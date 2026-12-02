@@ -448,7 +448,7 @@ export const api = {
     endTime: string;
     topic: string;
     classroom: string;
-    status: 'Conducted' | 'Cancelled';
+    status: 'Scheduled' | 'Conducted' | 'Cancelled';
     attendance: Array<{ studentId: string; status: 'Present' | 'Absent' | 'Excused' }>;
   }): Promise<{ session: ClassSession; recordsCreated: number }> {
     return requestJson<{ session: ClassSession; recordsCreated: number }>('/api/faculty/classes', {
@@ -815,12 +815,28 @@ export const api = {
     session: QRAttendanceSession;
     attempts: AttendanceSubmissionAttempt[];
     verifications: RandomInClassVerification[];
+    roster?: Array<{
+      studentId: string;
+      studentName: string;
+      studentIdentifier: string;
+      sectionDisplayName: string;
+      status: 'Present' | 'Absent' | 'Excused' | 'Pending';
+      recordSource?: string;
+      timestamp?: string;
+      recordedByName?: string;
+      conflictAlert?: string;
+      verificationMethod: 'QR' | 'Manual' | 'None';
+    }>;
+    summary?: {
+      totalEnrolled: number;
+      presentCount: number;
+      absentCount: number;
+      excusedCount: number;
+      pendingCount: number;
+      completionPercentage: number;
+    };
   }> {
-    return requestJson<{
-      session: QRAttendanceSession;
-      attempts: AttendanceSubmissionAttempt[];
-      verifications: RandomInClassVerification[];
-    }>(`/api/qr-sessions/${id}`);
+    return requestJson(`/api/qr-sessions/${id}`);
   },
 
   refreshQrToken(

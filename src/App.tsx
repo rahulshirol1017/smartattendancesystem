@@ -17,6 +17,7 @@ import { AuthPage } from './views/AuthPage.tsx';
 import { CorrectionsView } from './views/CorrectionsView.tsx';
 import { DashboardView } from './views/DashboardView.tsx';
 import { HeroPage } from './views/HeroPage.tsx';
+import { AttendanceHistoryView } from './views/AttendanceHistoryView.tsx';
 import { MyAttendanceView } from './views/MyAttendanceView.tsx';
 import { ProfileSettingsView } from './views/ProfileSettingsView.tsx';
 import { ReportsHistoryView } from './views/ReportsHistoryView.tsx';
@@ -374,6 +375,7 @@ export default function App() {
           onOpenSubjectReport={handleOpenSubjectReport}
           onOpenSessionForAttendance={handleOpenSessionForAttendance}
           onNavigate={handleSectionNavigate}
+          onRefreshWorkspace={loadWorkspaceData}
         />
       )}
 
@@ -391,12 +393,27 @@ export default function App() {
           auditLogs={workspace.auditLogs}
           subjectMetrics={subjectMetrics}
           cohortUsers={workspace.cohortUsers}
+          activeQrSessions={workspace.activeQrSessions}
+          qrSessions={workspace.qrSessions}
           focusedSessionId={focusedSessionId}
           onClearFocusedSession={() => setFocusedSessionId(null)}
           onStartCorrectionForRecord={handleStartCorrectionForRecord}
           onOpenSubjectReport={handleOpenSubjectReport}
           onRefreshWorkspace={loadWorkspaceData}
-          onNavigate={handleSectionNavigate}
+        />
+      )}
+
+      {activeSection === 'attendance-history' && (
+        <AttendanceHistoryView
+          user={workspace.user}
+          policy={workspace.policy}
+          sections={workspace.sections}
+          facultyAssignments={workspace.facultyAssignments}
+          subjects={workspace.subjects}
+          classes={workspace.classes}
+          records={workspace.records}
+          cohortUsers={workspace.cohortUsers}
+          onStartCorrectionForRecord={handleStartCorrectionForRecord}
         />
       )}
 

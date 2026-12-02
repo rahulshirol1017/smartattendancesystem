@@ -7,8 +7,15 @@ import {
   RecognitionModelId,
 } from '../src/shared/types.ts';
 import { computeCentroidDescriptor, validateDescriptorVector } from './biometricMatcher.ts';
-import { getSecurityConfig } from './config.ts';
+import { getInfraConfig, getSecurityConfig } from './config.ts';
 import { BiometricEnrollmentModel } from './models.ts';
+import {
+  deleteSubjectFromQdrant,
+  previewQdrantReconciliation,
+  QdrantReconciliationPreview,
+  reconcileQdrantWithAuthoritativeStore,
+  syncSubjectEmbeddingsToQdrant,
+} from './qdrantService.ts';
 import mongoose from 'mongoose';
 
 /**
@@ -74,6 +81,14 @@ function decryptPayload<T>(blob: EncryptedBlob): T {
   return JSON.parse(decrypted.toString('utf8')) as T;
 }
 
+let cachedStoreMtimeMs: number | null = null;
+let cachedDecryptedById: Map<string, EnrolledSubjectRecord> = new Map();
+
+export function invalidateDecryptedBiometricCache(): void {
+  cachedStoreMtimeMs = null;
+  cachedDecryptedById.clear();
+}
+
 function getStorePath(): string {
   return path.resolve(process.cwd(), getSecurityConfig().referenceStorePath);
 }
@@ -92,6 +107,13 @@ function loadStore(): EncryptedStoreFile {
 }
 
 function saveStore(store: EncryptedStoreFile): void {
+  const infraCfg = getInfraConfig();
+  if (infraCfg.strictMongoRequired && (!mongoose.connection || mongoose.connection.readyState !== 1)) {
+    throw new Error(
+      'Authoritative MongoDB Atlas database is disconnected; biometric enrollment cannot be modified without durable persistence.'
+    );
+  }
+
   const storePath = getStorePath();
   const dir = path.dirname(storePath);
   if (!fs.existsSync(dir)) {
@@ -100,6 +122,7 @@ function saveStore(store: EncryptedStoreFile): void {
   const tmpPath = `${storePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, storePath);
+  invalidateDecryptedBiometricCache();
 
   // Asynchronously replicate encrypted biometric reference to MongoDB Atlas for persistence
   if (mongoose.connection && mongoose.connection.readyState === 1) {
@@ -122,36 +145,66 @@ function saveStore(store: EncryptedStoreFile): void {
 
 /**
  * Synchronizes encrypted biometric templates with MongoDB Atlas at startup.
- * Ensures persistent biometrics survive cloud ephemeral container restarts.
+ * Rehydrates missing or newer records from Atlas and only uploads verified,
+ * explicitly consented enrollments matching active students in Atlas (never
+ * automatically uploading unverified local-only templates).
  */
-export async function syncBiometricsWithMongo(): Promise<void> {
+export async function syncBiometricsWithMongo(verifiedStudentIds?: Set<string>): Promise<void> {
   if (!mongoose.connection || mongoose.connection.readyState !== 1) return;
   try {
     const mongoDocs = await BiometricEnrollmentModel.find({}).lean();
     const diskStore = loadStore();
     let mutated = false;
 
+    const mongoById = new Map<string, StoredEncryptedSubject>();
     if (mongoDocs && mongoDocs.length > 0) {
-      // Rehydrate local store from persistent cloud database
       for (const doc of mongoDocs) {
         const item = doc as unknown as StoredEncryptedSubject;
-        if (item.subjectId && !diskStore.subjects[item.subjectId]) {
+        if (!item.subjectId) continue;
+        mongoById.set(item.subjectId, item);
+        const existingLocal = diskStore.subjects[item.subjectId];
+        if (
+          !existingLocal ||
+          (item.updatedAt && existingLocal.updatedAt && item.updatedAt > existingLocal.updatedAt)
+        ) {
           diskStore.subjects[item.subjectId] = item;
           mutated = true;
         }
       }
-    } else {
-      // Seed MongoDB Atlas with existing local templates if Atlas is fresh
-      const localSubjects = Object.values(diskStore.subjects);
-      if (localSubjects.length > 0) {
-        await BiometricEnrollmentModel.insertMany(localSubjects);
-        console.log(`[BiometricStore] Seeded ${localSubjects.length} biometric templates into MongoDB Atlas.`);
+    }
+
+    // Only upload verified, consented local templates matching active students (never unverified local-only templates)
+    if (verifiedStudentIds && verifiedStudentIds.size > 0) {
+      const missingVerifiedInMongo = Object.values(diskStore.subjects).filter(
+        (s) =>
+          !mongoById.has(s.subjectId) &&
+          s.consentConfirmed === true &&
+          verifiedStudentIds.has(s.subjectId.toUpperCase())
+      );
+      if (missingVerifiedInMongo.length > 0) {
+        await Promise.all(
+          missingVerifiedInMongo.map((s) =>
+            BiometricEnrollmentModel.updateOne(
+              { subjectId: s.subjectId },
+              { $set: s },
+              { upsert: true }
+            )
+          )
+        );
+        console.log(
+          `[BiometricStore] Synchronized ${missingVerifiedInMongo.length} verified biometric templates into MongoDB Atlas.`
+        );
       }
     }
 
     if (mutated) {
       const storePath = getStorePath();
+      const dir = path.dirname(storePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
       fs.writeFileSync(storePath, JSON.stringify(diskStore, null, 2), { encoding: 'utf8', mode: 0o600 });
+      invalidateDecryptedBiometricCache();
       console.log(`[BiometricStore] Synchronized ${Object.keys(diskStore.subjects).length} biometric templates from MongoDB Atlas.`);
     }
   } catch (err) {
@@ -205,12 +258,43 @@ export function listEnrolledSubjectsSummary(): Array<{
   }));
 }
 
+function ensureDecryptedCacheLoaded(): Map<string, EnrolledSubjectRecord> {
+  const storePath = getStorePath();
+  if (!fs.existsSync(storePath)) {
+    cachedStoreMtimeMs = null;
+    cachedDecryptedById.clear();
+    return cachedDecryptedById;
+  }
+
+  let currentMtimeMs = 0;
+  try {
+    currentMtimeMs = fs.statSync(storePath).mtimeMs;
+  } catch {
+    currentMtimeMs = 0;
+  }
+
+  if (cachedStoreMtimeMs !== null && currentMtimeMs === cachedStoreMtimeMs && cachedDecryptedById.size > 0) {
+    return cachedDecryptedById;
+  }
+
+  const store = loadStore();
+  const nextMap = new Map<string, EnrolledSubjectRecord>();
+  for (const stored of Object.values(store.subjects)) {
+    try {
+      nextMap.set(stored.subjectId.trim(), decryptSubjectRecord(stored));
+    } catch {
+      // ignore undecryptable record
+    }
+  }
+  cachedDecryptedById = nextMap;
+  cachedStoreMtimeMs = currentMtimeMs;
+  return cachedDecryptedById;
+}
+
 export function getEnrolledSubject(subjectId: string): EnrolledSubjectRecord | null {
   try {
-    const store = loadStore();
-    const stored = store.subjects[subjectId.trim()];
-    if (!stored) return null;
-    return decryptSubjectRecord(stored);
+    const cache = ensureDecryptedCacheLoaded();
+    return cache.get(subjectId.trim()) || null;
   } catch (err) {
     console.warn(`[BiometricStore] Warning: could not decrypt biometric record for ${subjectId}:`, err instanceof Error ? err.message : String(err));
     return null;
@@ -218,16 +302,7 @@ export function getEnrolledSubject(subjectId: string): EnrolledSubjectRecord | n
 }
 
 export function getAllEnrolledSubjects(): EnrolledSubjectRecord[] {
-  const store = loadStore();
-  const list: EnrolledSubjectRecord[] = [];
-  for (const stored of Object.values(store.subjects)) {
-    try {
-      list.push(decryptSubjectRecord(stored));
-    } catch {
-      // ignore undecryptable record
-    }
-  }
-  return list;
+  return Array.from(ensureDecryptedCacheLoaded().values());
 }
 
 export function upsertEnrolledSubject(params: {
@@ -323,7 +398,7 @@ export function upsertEnrolledSubject(params: {
   store.subjects[subjectId] = storedRecord;
   saveStore(store);
 
-  return {
+  const enrolledRecord: EnrolledSubjectRecord = {
     subjectId: storedRecord.subjectId,
     displayName: storedRecord.displayName,
     modelId: storedRecord.modelId,
@@ -335,6 +410,78 @@ export function upsertEnrolledSubject(params: {
     consentConfirmed: true,
     consentRecordedAt: storedRecord.consentRecordedAt,
     updatedAt: now,
+  };
+
+  syncSubjectEmbeddingsToQdrant(
+    enrolledRecord,
+    params.mode === 'replace' ? 'replace' : 'append'
+  ).catch(() => {});
+
+  return enrolledRecord;
+}
+
+export function filterVerifiedEnrolledSubjects(
+  verifiedStudentIds?: Set<string>
+): {
+  verified: EnrolledSubjectRecord[];
+  skippedUnverified: Array<{ subjectId: string; reason: string }>;
+} {
+  const cfg = getSecurityConfig();
+  const all = getAllEnrolledSubjects();
+  const verified: EnrolledSubjectRecord[] = [];
+  const skippedUnverified: Array<{ subjectId: string; reason: string }> = [];
+
+  for (const subj of all) {
+    if (!subj.consentConfirmed) {
+      skippedUnverified.push({ subjectId: subj.subjectId, reason: 'Consent not confirmed' });
+      continue;
+    }
+    if (subj.modelVersion !== cfg.expectedModelVersion || subj.embeddingDim !== 512) {
+      skippedUnverified.push({
+        subjectId: subj.subjectId,
+        reason: `Incompatible modelVersion (${subj.modelVersion}) or dimension (${subj.embeddingDim})`,
+      });
+      continue;
+    }
+    if (!Array.isArray(subj.embeddings) || subj.embeddings.length === 0) {
+      skippedUnverified.push({ subjectId: subj.subjectId, reason: 'No approved facial embeddings' });
+      continue;
+    }
+    if (verifiedStudentIds && !verifiedStudentIds.has(subj.subjectId.toUpperCase())) {
+      skippedUnverified.push({
+        subjectId: subj.subjectId,
+        reason: 'Local-only biometric template not verified against active student directory',
+      });
+      continue;
+    }
+    verified.push(subj);
+  }
+
+  return { verified, skippedUnverified };
+}
+
+export async function previewBiometricVectorReconciliation(
+  verifiedStudentIds?: Set<string>
+): Promise<QdrantReconciliationPreview> {
+  const { verified, skippedUnverified } = filterVerifiedEnrolledSubjects(verifiedStudentIds);
+  return previewQdrantReconciliation(verified, skippedUnverified);
+}
+
+export async function reconcileBiometricVectorIndex(
+  verifiedStudentIds?: Set<string>
+): Promise<{
+  ok: boolean;
+  preview: QdrantReconciliationPreview;
+  subjectsSynced: number;
+  pointsUpserted: number;
+  orphansRemoved: number;
+}> {
+  const { verified, skippedUnverified } = filterVerifiedEnrolledSubjects(verifiedStudentIds);
+  const preview = await previewQdrantReconciliation(verified, skippedUnverified);
+  const res = await reconcileQdrantWithAuthoritativeStore(verified);
+  return {
+    ...res,
+    preview,
   };
 }
 
@@ -349,5 +496,6 @@ export function deleteEnrolledSubject(subjectId: string): boolean {
   if (mongoose.connection && mongoose.connection.readyState === 1) {
     BiometricEnrollmentModel.deleteOne({ subjectId: cleanId }).catch(() => {});
   }
+  deleteSubjectFromQdrant(cleanId).catch(() => {});
   return true;
 }

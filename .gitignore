@@ -7,7 +7,9 @@ coverage/
 .env
 .env.*
 !.env.example
+!.env.production.example
 .local_db/
+.local_infra/
 .private_uploads/
 uploads/
 .backup/

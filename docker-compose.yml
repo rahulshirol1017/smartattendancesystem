@@ -1,0 +1,59 @@
+# ==============================================================================
+# VTU Smart Attendance System - Local Infrastructure (Redis + Qdrant)
+# ==============================================================================
+# Development setup ONLY. Ports are bound strictly to 127.0.0.1 (localhost).
+# Do NOT deploy this local compose file directly to cloud environments without
+# enabling TLS and strong service authentication.
+#
+# Startup:  docker compose up -d
+# Shutdown: docker compose down
+# ==============================================================================
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: vtu-attendance-redis
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --save
+      - "60"
+      - "1"
+      - --protected-mode
+      - "yes"
+    volumes:
+      - vtu_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    container_name: vtu-attendance-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    environment:
+      # Optional local API key; set QDRANT_API_KEY in .env before non-localhost exposure
+      QDRANT__SERVICE__ENABLE_TLS: "false"
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - vtu_qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  vtu_redis_data:
+    driver: local
+  vtu_qdrant_data:
+    driver: local

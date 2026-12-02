@@ -503,6 +503,7 @@ export interface AppNotification {
 export type NavigationSection =
   | 'dashboard'
   | 'my-attendance'
+  | 'attendance-history'
   | 'subject-reports'
   | 'corrections'
   | 'timetable'

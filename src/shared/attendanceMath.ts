@@ -179,12 +179,9 @@ export function computeSubjectAttendance(
     const cls = sessionMap.get(rec.classId) || sessions.find((s) => s.id === rec.classId);
     if (!cls) continue;
 
-    // Scheduled, Confirmed, or Rescheduled (not conducted) sessions never receive conducted counts
-    if (
-      cls.status === 'Scheduled' ||
-      cls.status === 'Confirmed' ||
-      cls.status === 'Rescheduled'
-    ) {
+    // Rescheduled sessions never receive conducted counts; official records on Scheduled/Confirmed
+    // active sessions reflect immediately as students are marked via QR or Manual Attendance.
+    if (cls.status === 'Rescheduled') {
       continue;
     }
 

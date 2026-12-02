@@ -1,6 +1,11 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { StandingIndicator } from '../components/StatusIndicator.tsx';
 import { computeSubjectAttendance } from '../shared/attendanceMath.ts';
+import {
+  checkSessionMarkEligibility,
+  getKolkataNowParts,
+  parseTimeToMinutes,
+} from '../shared/sessionEligibility.ts';
 import {
   AcademicSection,
   AttendanceCorrectionRequest,
@@ -36,10 +41,11 @@ interface DashboardViewProps {
   onOpenSubjectReport: (subjectId: string) => void;
   onOpenSessionForAttendance: (sessionId: string) => void;
   onNavigate: (section: NavigationSection) => void;
+  onRefreshWorkspace?: () => Promise<void>;
 }
 
 function getTimeGreeting(): string {
-  const hour = new Date().getHours();
+  const hour = Number(getKolkataNowParts().timeStr.split(':')[0] || '12');
   if (hour < 12) return 'Good morning';
   if (hour < 17) return 'Good afternoon';
   return 'Good evening';
@@ -75,23 +81,61 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenSubjectReport,
   onOpenSessionForAttendance,
   onNavigate,
+  onRefreshWorkspace,
 }) => {
+  const [clockTick, setClockTick] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    onRefreshWorkspace?.().catch(() => {});
+  }, [onRefreshWorkspace]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setClockTick(Date.now());
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const kolkataNow = useMemo(() => getKolkataNowParts(new Date(clockTick)), [clockTick]);
   const greeting = getTimeGreeting();
   const activeClassSession = activeQrSessions.find(
     (s) => s.status === 'ACTIVE' && (!user.sectionId || s.sectionId === user.sectionId)
   );
+
+  // Deduplicated centralized attendance records by classId::studentId
+  const recordByClassStudent = useMemo(() => {
+    const map = new Map<string, AttendanceRecord>();
+    for (const r of records) {
+      const key = `${r.classId}::${r.studentId}`;
+      const existing = map.get(key);
+      if (
+        !existing ||
+        (r.correctionVersion || 0) > (existing.correctionVersion || 0) ||
+        ((r.correctionVersion || 0) === (existing.correctionVersion || 0) &&
+          (r.timestamp || '') > (existing.timestamp || ''))
+      ) {
+        map.set(key, r);
+      }
+    }
+    return map;
+  }, [records]);
 
   const studentUpcomingClasses = useMemo(() => {
     if (user.role !== 'student') return [];
     const subjectMap = new Map<string, SubjectItem>(subjects.map((s) => [s.id, s]));
 
     const scheduledSessions = classes
-      .filter(
-        (c) =>
-          (!user.sectionId || c.sectionId === user.sectionId) &&
-          (c.status === 'Scheduled' || c.status === 'Confirmed') &&
-          c.approvalStatus === 'Approved'
-      )
+      .filter((c) => {
+        if (user.sectionId && c.sectionId !== user.sectionId) return false;
+        if (c.status !== 'Scheduled' && c.status !== 'Confirmed') return false;
+        if (c.approvalStatus !== 'Approved' || c.attendanceSubmitted) return false;
+        if (c.date < kolkataNow.dateStr) return false;
+        if (c.date === kolkataNow.dateStr) {
+          const endMin = parseTimeToMinutes(c.endTime);
+          if (endMin !== null && kolkataNow.minutes > endMin) return false;
+        }
+        return true;
+      })
       .sort((a, b) => `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`));
 
     const items: Array<{
@@ -149,36 +193,142 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
 
     return items.slice(0, 3);
-  }, [user, subjects, classes, timetable]);
+  }, [user, subjects, classes, timetable, kolkataNow]);
 
   const sortedFacultyClasses = useMemo(() => {
     if (user.role !== 'faculty') return [];
     const subjectMap = new Map<string, SubjectItem>(subjects.map((s) => [s.id, s]));
-    const pending = classes
-      .filter(
-        (s) =>
-          (s.facultyId === user.id || s.scheduledFacultyId === user.id) &&
-          (s.status === 'Scheduled' || s.status === 'Confirmed') &&
-          s.approvalStatus === 'Approved'
-      )
-      .sort((a, b) => `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`));
+    const myAssignments = facultyAssignments.filter(
+      (fa) => fa.facultyId === user.id && fa.status === 'Active'
+    );
+    const assignedPairKeys = new Set(myAssignments.map((fa) => `${fa.sectionId}::${fa.subjectId}`));
+
+    const isFacultyClass = (s: ClassSession) =>
+      s.facultyId === user.id ||
+      s.scheduledFacultyId === user.id ||
+      assignedPairKeys.has(`${s.sectionId}::${s.subjectId}`);
+
+    const computeCounts = (cls: ClassSession) => {
+      const secStudents = cohortUsers.filter(
+        (u) => u.role === 'student' && u.sectionId === cls.sectionId && u.accountStatus === 'Active'
+      );
+      let present = 0;
+      let absent = 0;
+      let excused = 0;
+      const isFinalized = Boolean(cls.attendanceSubmitted || cls.status === 'Conducted');
+
+      for (const stu of secStudents) {
+        const rec = recordByClassStudent.get(`${cls.id}::${stu.id}`);
+        if (rec) {
+          const resolved =
+            rec.status === 'Corrected'
+              ? rec.effectivePresent
+                ? 'Present'
+                : 'Absent'
+              : rec.status;
+          if (resolved === 'Present') present++;
+          else if (resolved === 'Excused') excused++;
+          else absent++;
+        } else if (isFinalized) {
+          absent++;
+        }
+      }
+      return { present, absent, excused, total: secStudents.length };
+    };
+
+    // Today's scheduled or currently active classes (independent of QR sessions)
+    const todayPending = classes
+      .filter((s) => {
+        if (!isFacultyClass(s)) return false;
+        if (s.status === 'Cancelled' || s.status === 'Rescheduled') return false;
+        if (s.attendanceSubmitted || s.status === 'Conducted') return false;
+        if (s.approvalStatus !== 'Approved') return false;
+        if (s.date !== kolkataNow.dateStr) return false;
+        const endMin = parseTimeToMinutes(s.endTime);
+        if (endMin !== null && kolkataNow.minutes > endMin) return false;
+        return true;
+      })
+      .sort((a, b) => a.startTime.localeCompare(b.startTime));
 
     const recentConducted = classes
       .filter(
-        (s) =>
-          (s.facultyId === user.id || s.scheduledFacultyId === user.id) &&
-          s.status === 'Conducted'
+        (s) => isFacultyClass(s) && (s.status === 'Conducted' || s.attendanceSubmitted)
       )
       .sort((a, b) => `${b.date}T${b.startTime}`.localeCompare(`${a.date}T${a.startTime}`))
-      .slice(0, 4);
+      .slice(0, 5);
 
-    const combined = [...pending, ...recentConducted].slice(0, 6);
+    const combined = [...todayPending, ...recentConducted].slice(0, 6);
+    const nowDate = new Date(clockTick);
+
     return combined.map((s) => ({
       ...s,
       resolvedSubjectName: s.subjectName || subjectMap.get(s.subjectId)?.name || 'Course',
       resolvedSubjectCode: s.subjectCode || subjectMap.get(s.subjectId)?.code || '',
+      isEligibleNow: checkSessionMarkEligibility(s, nowDate).eligible,
+      counts: computeCounts(s),
     }));
-  }, [user, subjects, classes]);
+  }, [user, subjects, classes, facultyAssignments, cohortUsers, recordByClassStudent, kolkataNow, clockTick]);
+
+  const facultyAssignmentStats = useMemo(() => {
+    if (user.role !== 'faculty') return new Map<string, { conducted: number; present: number; absent: number; excused: number; percentage: number | null }>();
+    const map = new Map<string, { conducted: number; present: number; absent: number; excused: number; percentage: number | null }>();
+    const myAssignments = facultyAssignments.filter(
+      (fa) => fa.facultyId === user.id && fa.status === 'Active'
+    );
+
+    for (const fa of myAssignments) {
+      const secStudents = cohortUsers.filter(
+        (u) => u.role === 'student' && u.sectionId === fa.sectionId && u.accountStatus === 'Active'
+      );
+      const relevantClasses = classes.filter(
+        (c) =>
+          c.sectionId === fa.sectionId &&
+          c.subjectId === fa.subjectId &&
+          c.status !== 'Cancelled' &&
+          c.status !== 'Rescheduled' &&
+          (c.status === 'Conducted' ||
+            c.attendanceSubmitted ||
+            secStudents.some((stu) => recordByClassStudent.has(`${c.id}::${stu.id}`)))
+      );
+
+      let present = 0;
+      let absent = 0;
+      let excused = 0;
+
+      for (const cls of relevantClasses) {
+        const isFinalized = Boolean(cls.attendanceSubmitted || cls.status === 'Conducted');
+        for (const stu of secStudents) {
+          const rec = recordByClassStudent.get(`${cls.id}::${stu.id}`);
+          if (rec) {
+            const resolved =
+              rec.status === 'Corrected'
+                ? rec.effectivePresent
+                  ? 'Present'
+                  : 'Absent'
+                : rec.status;
+            if (resolved === 'Present') present++;
+            else if (resolved === 'Excused') excused++;
+            else absent++;
+          } else if (isFinalized) {
+            absent++;
+          }
+        }
+      }
+
+      const denom = present + absent + (policy.excusedAbsencePolicy === 'count_as_attended' || policy.excusedAbsencePolicy === 'count_as_missed' ? excused : 0);
+      const num = present + (policy.excusedAbsencePolicy === 'count_as_attended' ? excused : 0);
+      const percentage = denom > 0 ? Math.round((num / denom) * 1000) / 10 : null;
+
+      map.set(fa.id, {
+        conducted: relevantClasses.length,
+        present,
+        absent,
+        excused,
+        percentage,
+      });
+    }
+    return map;
+  }, [user.role, user.id, facultyAssignments, cohortUsers, classes, recordByClassStudent, policy.excusedAbsencePolicy]);
 
   const adminSectionRows = useMemo(() => {
     if (user.role !== 'admin') return [];
@@ -196,7 +346,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       );
       const secSubjects = subjects.filter((s) => secSubjectIds.includes(s.id));
       const conductedSessions = classes.filter(
-        (c) => c.sectionId === sec.id && c.status === 'Conducted'
+        (c) => c.sectionId === sec.id && (c.status === 'Conducted' || c.attendanceSubmitted)
       ).length;
 
       let sumPct = 0;
@@ -502,48 +652,60 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  sortedFacultyClasses.map((cls) => (
-                    <tr key={cls.id} className="hover:bg-[#FAF3E3]/55">
-                      <td className="py-3.5 px-4 whitespace-nowrap tabular-nums">
-                        <div className="font-medium text-[#241710]">
-                          {cls.startTime} – {cls.endTime}
-                        </div>
-                        <div className="text-xs text-[#6B5A4C]">{formatShortDate(cls.date)}</div>
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <div className="font-medium text-[#241710]">{cls.resolvedSubjectName}</div>
-                        <div className="text-xs text-[#6B5A4C] font-mono">
-                          {cls.resolvedSubjectCode}
-                          {cls.sessionType !== 'Regular' ? ` · ${cls.sessionType}` : ''}
-                        </div>
-                      </td>
-                      <td className="py-3.5 px-4 font-medium text-[#241710] whitespace-nowrap">
-                        {cls.sectionDisplayName}
-                      </td>
-                      <td className="py-3.5 px-4 text-[#6B5A4C] whitespace-nowrap">
-                        {cls.classroom}
-                      </td>
-                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                        {cls.attendanceSubmitted || cls.status === 'Conducted' ? (
-                          <button
-                            type="button"
-                            onClick={() => onOpenSessionForAttendance(cls.id)}
-                            className="rounded border border-[#E3D2B4] bg-[#FFFDF8] px-3 py-1.5 text-xs font-medium text-[#241710] hover:bg-[#FAF3E3]"
-                          >
-                            Edit Register
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => onOpenSessionForAttendance(cls.id)}
-                            className="rounded bg-[#165B33] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#104526]"
-                          >
-                            Mark Attendance
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))
+                  sortedFacultyClasses.map((cls) => {
+                    const isConducted = Boolean(cls.attendanceSubmitted || cls.status === 'Conducted');
+                    return (
+                      <tr key={cls.id} className="hover:bg-[#FAF3E3]/55">
+                        <td className="py-3.5 px-4 whitespace-nowrap tabular-nums">
+                          <div className="font-medium text-[#241710]">
+                            {cls.startTime} – {cls.endTime}
+                          </div>
+                          <div className="text-xs text-[#6B5A4C]">{formatShortDate(cls.date)}</div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="font-medium text-[#241710]">{cls.resolvedSubjectName}</div>
+                          <div className="text-xs text-[#6B5A4C] font-mono">
+                            {cls.resolvedSubjectCode}
+                            {cls.sessionType !== 'Regular' ? ` · ${cls.sessionType}` : ''}
+                            {(isConducted || cls.counts.present + cls.counts.absent + cls.counts.excused > 0) && (
+                              <span className="ml-2 font-sans text-[#6B5A4C]">
+                                · P:{cls.counts.present} A:{cls.counts.absent} E:{cls.counts.excused}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 font-medium text-[#241710] whitespace-nowrap">
+                          {cls.sectionDisplayName}
+                        </td>
+                        <td className="py-3.5 px-4 text-[#6B5A4C] whitespace-nowrap">
+                          {cls.classroom}
+                        </td>
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                          {isConducted ? (
+                            <button
+                              type="button"
+                              onClick={() => onNavigate('attendance-history')}
+                              className="rounded border border-[#E3D2B4] bg-[#FFFDF8] px-3 py-1.5 text-xs font-medium text-[#241710] hover:bg-[#FAF3E3]"
+                            >
+                              View History
+                            </button>
+                          ) : cls.isEligibleNow ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenSessionForAttendance(cls.id)}
+                              className="rounded bg-[#165B33] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#104526]"
+                            >
+                              Mark Attendance
+                            </button>
+                          ) : (
+                            <span className="text-xs text-[#6B5A4C]">
+                              Opens at {cls.startTime}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -575,12 +737,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     const weeklyCount = timetable.filter(
                       (t) => t.facultyAssignmentId === fa.id && t.status === 'Active'
                     ).length;
-                    const conductedCount = classes.filter(
-                      (c) =>
-                        c.sectionId === fa.sectionId &&
-                        c.subjectId === fa.subjectId &&
-                        c.status === 'Conducted'
-                    ).length;
+                    const stats = facultyAssignmentStats.get(fa.id);
+                    const conductedCount = stats?.conducted ?? 0;
                     return (
                       <tr key={fa.id} className="hover:bg-[#FAF3E3]/55">
                         <td className="py-3 px-4 font-medium text-[#241710]">
@@ -591,7 +749,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           <div className="text-xs text-[#6B5A4C] font-mono">{fa.subjectCode}</div>
                         </td>
                         <td className="py-3 px-4 tabular-nums text-[#241710]">{weeklyCount}</td>
-                        <td className="py-3 px-4 tabular-nums text-[#241710]">{conductedCount}</td>
+                        <td className="py-3 px-4 tabular-nums text-[#241710]">
+                          <span>{conductedCount}</span>
+                          {stats && conductedCount > 0 && (
+                            <span className="ml-2 text-xs text-[#6B5A4C]">
+                              · P:{stats.present} A:{stats.absent} E:{stats.excused}
+                              {stats.percentage !== null ? ` (${stats.percentage}%)` : ''}
+                            </span>
+                          )}
+                        </td>
                         <td className="py-3 px-4 text-right">
                           <button
                             type="button"

@@ -36,6 +36,7 @@ const FACULTY_NAV_ORDER: NavigationSection[] = [
   'dashboard',
   'qr-attendance',
   'my-attendance',
+  'attendance-history',
   'timetable',
   'subject-reports',
   'corrections',
@@ -133,6 +134,8 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
           return 'QR Attendance';
         case 'my-attendance':
           return 'Mark Attendance';
+        case 'attendance-history':
+          return 'Attendance History';
         case 'timetable':
           return 'Timetable';
         case 'subject-reports':

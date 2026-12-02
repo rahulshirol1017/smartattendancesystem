@@ -17,20 +17,16 @@ import {
   ExternalLink,
   MapPin,
   ShieldCheck,
-  UserCheck,
-  QrCode as QrIcon,
 } from 'lucide-react';
 import { api } from '../api/client.ts';
+import { checkSessionMarkEligibility } from '../shared/sessionEligibility.ts';
 import {
   AttendanceSubmissionAttempt,
-  CentralizedAttendanceRosterItem,
-  CentralizedAttendanceSummary,
   ClassSession,
   FacultyAssignment,
   InstitutionalPolicy,
   QRAttendanceSession,
   RandomInClassVerification,
-  RecordSource,
   SubjectItem,
   UserProfile,
 } from '../shared/types.ts';
@@ -59,19 +55,6 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
     return facultyAssignments.filter((a) => a.facultyId === user.id && a.status === 'Active');
   }, [facultyAssignments, user.id]);
 
-  // Markable classes for this faculty member
-  const markableClasses = useMemo(() => {
-    return classes
-      .filter(
-        (c) =>
-          (user.role === 'admin' || c.facultyId === user.id || c.scheduledFacultyId === user.id) &&
-          c.status !== 'Cancelled' &&
-          c.status !== 'Rescheduled'
-      )
-      .sort((a, b) => `${b.date}T${b.startTime}`.localeCompare(`${a.date}T${a.startTime}`));
-  }, [classes, user]);
-
-  const [selectedClassId, setSelectedClassId] = useState<string>(() => markableClasses[0]?.id || '');
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>(
     availablePairs[0]?.id || ''
   );
@@ -83,6 +66,20 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
   const [activeSession, setActiveSession] = useState<QRAttendanceSession | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [attempts, setAttempts] = useState<AttendanceSubmissionAttempt[]>([]);
+  const [classRoster, setClassRoster] = useState<
+    Array<{
+      studentId: string;
+      studentName: string;
+      studentIdentifier: string;
+      sectionDisplayName: string;
+      status: 'Present' | 'Absent' | 'Excused' | 'Pending';
+      recordSource?: string;
+      timestamp?: string;
+      recordedByName?: string;
+      conflictAlert?: string;
+      verificationMethod: 'QR' | 'Manual' | 'None';
+    }>
+  >([]);
   const [verifications, setVerifications] = useState<RandomInClassVerification[]>([]);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [randomModalOpen, setRandomModalOpen] = useState<boolean>(false);
@@ -91,26 +88,6 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
   const [isLocatingHost, setIsLocatingHost] = useState<boolean>(false);
   const [hostCoords, setHostCoords] = useState<{ lat: number; lng: number; accuracy: number } | null>(null);
   const [hostGpsStatus, setHostGpsStatus] = useState<'pending' | 'acquired' | 'error'>('pending');
-
-  // Centralized Attendance Register state for active session
-  const [centralizedRoster, setCentralizedRoster] = useState<CentralizedAttendanceRosterItem[]>([]);
-  const [centralizedSummary, setCentralizedSummary] = useState<CentralizedAttendanceSummary | null>(null);
-  const [updatingStudentId, setUpdatingStudentId] = useState<string | null>(null);
-  const [isFinalizing, setIsFinalizing] = useState<boolean>(false);
-
-  // Auto-sync class selection with assignments & classroom
-  useEffect(() => {
-    if (selectedClassId) {
-      const cls = markableClasses.find((c) => c.id === selectedClassId);
-      if (cls) {
-        const pair = availablePairs.find(
-          (a) => a.sectionId === cls.sectionId && a.subjectId === cls.subjectId
-        );
-        if (pair) setSelectedAssignmentId(pair.id);
-        if (cls.classroom) setClassroomInput(cls.classroom);
-      }
-    }
-  }, [selectedClassId, markableClasses, availablePairs]);
   const [hostGpsError, setHostGpsError] = useState<string | null>(null);
 
   // Anti-Screenshot & Screen Capture Protection State
@@ -135,6 +112,38 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
   const selectedAssignment = useMemo(() => {
     return availablePairs.find((a) => a.id === selectedAssignmentId) || availablePairs[0];
   }, [availablePairs, selectedAssignmentId]);
+
+  // Synchronize active or selected section to storage so Manual Attendance automatically matches
+  useEffect(() => {
+    if (activeSession) {
+      try {
+        localStorage.setItem(
+          'vtu_active_qr_sync',
+          JSON.stringify({
+            sectionId: activeSession.sectionId,
+            subjectId: activeSession.subjectId,
+            classId: activeSession.classId,
+            timestamp: Date.now(),
+          })
+        );
+      } catch {
+        // Safe storage write
+      }
+    } else if (selectedAssignment) {
+      try {
+        localStorage.setItem(
+          'vtu_active_qr_sync',
+          JSON.stringify({
+            sectionId: selectedAssignment.sectionId,
+            subjectId: selectedAssignment.subjectId,
+            timestamp: Date.now(),
+          })
+        );
+      } catch {
+        // Safe storage write
+      }
+    }
+  }, [activeSession, selectedAssignment]);
 
   // Load existing active session if one is already running
   useEffect(() => {
@@ -344,11 +353,15 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
         const data = await api.getQrSession(current.id);
         setAttempts(data.attempts);
         setVerifications(data.verifications);
+        if (Array.isArray(data.roster)) {
+          setClassRoster(data.roster);
+        }
 
         if (data.session.status === 'CLOSED') {
           setActiveSession((prev) =>
             prev ? { ...prev, status: 'CLOSED', closedAt: data.session.closedAt } : null
           );
+          if (onSessionUpdated) onSessionUpdated();
         } else {
           setActiveSession((prev) => {
             if (!prev) return data.session;
@@ -360,17 +373,6 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
               rejectedCount: data.session.rejectedCount,
             };
           });
-        }
-
-        const targetClassId = current.classId || data.session.classId;
-        if (targetClassId) {
-          try {
-            const classData = await api.getClassAttendance(targetClassId);
-            setCentralizedRoster(classData.roster);
-            setCentralizedSummary(classData.summary);
-          } catch {
-            // Quiet fallback
-          }
         }
       } catch (err) {
         console.warn('Failed to poll session status:', err);
@@ -449,8 +451,14 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
 
     const startWithCoords = async (hostLat: number, hostLng: number, hostAcc: number) => {
       try {
+        const existingEligibleClass = classes.find(
+          (c) =>
+            c.sectionId === selectedAssignment.sectionId &&
+            c.subjectId === selectedAssignment.subjectId &&
+            checkSessionMarkEligibility(c).eligible
+        );
         const { session } = await api.createQrSession({
-          classId: selectedClassId || undefined,
+          classId: existingEligibleClass?.id,
           sectionId: selectedAssignment.sectionId,
           subjectId: selectedAssignment.subjectId,
           durationMinutes,
@@ -461,14 +469,9 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
         });
         setActiveSession(session);
         setAttempts([]);
+        setClassRoster([]);
         setVerifications([]);
         setIsLocatingHost(false);
-        if (session.classId) {
-          api.getClassAttendance(session.classId).then((res) => {
-            setCentralizedRoster(res.roster);
-            setCentralizedSummary(res.summary);
-          }).catch(() => {});
-        }
         if (onSessionUpdated) onSessionUpdated();
       } catch (err) {
         setIsLocatingHost(false);
@@ -509,60 +512,6 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
     }
   };
 
-  // Interactive toggle for centralized attendance row
-  const handleToggleSingleStatus = async (
-    studentId: string,
-    status: 'Present' | 'Absent' | 'Excused'
-  ) => {
-    const targetClassId = activeSession?.classId;
-    if (!targetClassId) return;
-    setUpdatingStudentId(studentId);
-    try {
-      const res = await api.updateSingleAttendance({
-        classId: targetClassId,
-        studentId,
-        status,
-      });
-      setCentralizedRoster(res.roster);
-      setCentralizedSummary(res.summary);
-      if (onSessionUpdated) onSessionUpdated();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to update student attendance.');
-    } finally {
-      setUpdatingStudentId(null);
-    }
-  };
-
-  // Finalize Class from QR display
-  const handleFinalizeAttendance = async () => {
-    const targetClassId = activeSession?.classId;
-    if (!targetClassId) return;
-    const pendingCount = centralizedSummary?.pendingCount ?? 0;
-    if (
-      !window.confirm(
-        `Finalize attendance for this class? ${
-          pendingCount > 0 ? `${pendingCount} unrecorded students will be marked ABSENT in MongoDB.` : 'All students are recorded.'
-        }`
-      )
-    )
-      return;
-
-    setIsFinalizing(true);
-    try {
-      const res = await api.finalizeClassAttendance({ classId: targetClassId });
-      setCentralizedRoster(res.roster);
-      setCentralizedSummary(res.summary);
-      if (activeSession) {
-        setActiveSession((prev) => (prev ? { ...prev, status: 'CLOSED' } : null));
-      }
-      if (onSessionUpdated) onSessionUpdated();
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to finalize attendance.');
-    } finally {
-      setIsFinalizing(false);
-    }
-  };
-
   // Trigger Random In-Class Verification
   const handleTriggerRandomVerification = async () => {
     if (!activeSession) return;
@@ -580,14 +529,6 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
 
   const verifiedStudents = useMemo(() => {
     return attempts.filter((a) => a.classification === 'VERIFIED');
-  }, [attempts]);
-
-  const reviewStudents = useMemo(() => {
-    return attempts.filter((a) => a.classification === 'REVIEW_REQUIRED');
-  }, [attempts]);
-
-  const rejectedStudents = useMemo(() => {
-    return attempts.filter((a) => a.classification === 'REJECTED');
   }, [attempts]);
 
   // Format time mm:ss
@@ -845,32 +786,36 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
             </div>
           </div>
 
-          {/* Real-Time Live Statistics and Scan Roster */}
+          {/* Real-Time Live Statistics and Unified Class Roster */}
           <div className="lg:col-span-7 space-y-5">
             {/* Real-time counters */}
             <div className="grid grid-cols-4 gap-3">
               <div className="bg-[#FAF3E3] border border-[#E3D2B4] rounded-lg p-3 text-center">
                 <span className="text-[11px] text-[#241710]/70 block font-medium">Enrolled</span>
                 <span className="text-xl font-bold font-serif text-[#241710]">
-                  {activeSession.totalEnrolled || 62}
+                  {classRoster.length || activeSession.totalEnrolled || 0}
                 </span>
               </div>
               <div className="bg-emerald-50 border border-emerald-300 rounded-lg p-3 text-center">
-                <span className="text-[11px] text-emerald-800 block font-medium">Verified</span>
+                <span className="text-[11px] text-emerald-800 block font-medium">QR Verified</span>
                 <span className="text-xl font-bold font-serif text-emerald-800">
-                  {verifiedStudents.length}
+                  {classRoster.length > 0
+                    ? classRoster.filter((r) => r.verificationMethod === 'QR' && r.status === 'Present').length
+                    : verifiedStudents.length}
                 </span>
               </div>
               <div className="bg-amber-50 border border-amber-300 rounded-lg p-3 text-center">
-                <span className="text-[11px] text-amber-800 block font-medium">Review Req.</span>
+                <span className="text-[11px] text-amber-800 block font-medium">Manual</span>
                 <span className="text-xl font-bold font-serif text-amber-800">
-                  {reviewStudents.length}
+                  {classRoster.filter((r) => r.verificationMethod === 'Manual').length}
                 </span>
               </div>
-              <div className="bg-red-50 border border-red-300 rounded-lg p-3 text-center">
-                <span className="text-[11px] text-red-800 block font-medium">Rejected</span>
-                <span className="text-xl font-bold font-serif text-red-800">
-                  {rejectedStudents.length}
+              <div className="bg-white border border-[#E3D2B4] rounded-lg p-3 text-center">
+                <span className="text-[11px] text-[#6B5A4C] block font-medium">Pending</span>
+                <span className="text-xl font-bold font-serif text-[#241710]">
+                  {classRoster.length > 0
+                    ? classRoster.filter((r) => r.status === 'Pending').length
+                    : Math.max(0, (activeSession.totalEnrolled || 0) - verifiedStudents.length)}
                 </span>
               </div>
             </div>
@@ -922,12 +867,12 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
               </div>
             )}
 
-            {/* Scanned Attendance Attempts List */}
+            {/* Unified Class Attendance Roster (QR + Manual + Pending) */}
             <div className="bg-[#FAF3E3] border border-[#E3D2B4] rounded-lg overflow-hidden shadow-sm">
               <div className="px-4 py-3 bg-[#165B33] text-white flex items-center justify-between">
                 <h3 className="font-serif font-bold text-xs flex items-center gap-1.5">
                   <Users className="w-4 h-4 text-[#DF6A24]" />
-                  Live Attendance Scans ({attempts.length})
+                  Class Attendance Roster ({classRoster.length > 0 ? classRoster.length : attempts.length})
                 </h3>
                 <span className="text-[11px] text-white/80">
                   Auto-updating every 3 seconds
@@ -935,9 +880,94 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
               </div>
 
               <div className="max-h-[360px] overflow-y-auto divide-y divide-[#E3D2B4]/60">
-                {attempts.length === 0 ? (
+                {classRoster.length > 0 ? (
+                  classRoster.map((item) => {
+                    const qrAttempt = attempts.find((a) => a.studentId === item.studentId && a.classification === 'VERIFIED');
+                    return (
+                      <div
+                        key={item.studentId}
+                        className="p-3.5 hover:bg-[#FFFDF8] transition-colors flex items-center justify-between text-xs"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-gray-900">
+                              {item.studentName}
+                            </span>
+                            <span className="font-mono text-[11px] text-gray-600">
+                              ({item.studentIdentifier})
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 text-[11px] text-gray-500">
+                            {item.verificationMethod === 'QR' ? (
+                              <span>QR Facial Verification</span>
+                            ) : item.verificationMethod === 'Manual' ? (
+                              <span>Manual Attendance</span>
+                            ) : (
+                              <span>Awaiting verification or manual roll-call</span>
+                            )}
+                            {item.timestamp && (
+                              <>
+                                <span>•</span>
+                                <span>
+                                  {new Date(item.timestamp).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                    second: '2-digit',
+                                  })}
+                                </span>
+                              </>
+                            )}
+                            {qrAttempt?.devicePlatform && (
+                              <>
+                                <span>•</span>
+                                <span>{qrAttempt.devicePlatform}</span>
+                              </>
+                            )}
+                          </div>
+                          {item.conflictAlert && (
+                            <div className="text-[11px] text-red-600 font-medium">
+                              {item.conflictAlert}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="shrink-0 ml-3 flex items-center gap-1.5">
+                          {item.status === 'Present' && item.verificationMethod === 'QR' && (
+                            <span className="inline-flex items-center gap-1 bg-emerald-100 text-emerald-800 text-[11px] font-semibold px-2.5 py-1 rounded-full">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              QR Verified · Present
+                            </span>
+                          )}
+                          {item.status === 'Present' && item.verificationMethod === 'Manual' && (
+                            <span className="inline-flex items-center gap-1 bg-emerald-50 border border-emerald-300 text-emerald-800 text-[11px] font-semibold px-2.5 py-1 rounded-full">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Manual · Present
+                            </span>
+                          )}
+                          {item.status === 'Absent' && (
+                            <span className="inline-flex items-center gap-1 bg-red-100 text-red-800 text-[11px] font-semibold px-2.5 py-1 rounded-full">
+                              <XCircle className="w-3.5 h-3.5" />
+                              Manual · Absent
+                            </span>
+                          )}
+                          {item.status === 'Excused' && (
+                            <span className="inline-flex items-center gap-1 bg-amber-100 text-amber-800 text-[11px] font-semibold px-2.5 py-1 rounded-full">
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                              Manual · Excused
+                            </span>
+                          )}
+                          {item.status === 'Pending' && (
+                            <span className="inline-flex items-center gap-1 bg-stone-100 text-stone-600 text-[11px] font-medium px-2.5 py-1 rounded-full">
+                              Pending
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                ) : attempts.length === 0 ? (
                   <div className="p-8 text-center text-xs text-[#241710]/60">
-                    No student scans received yet for this active session.
+                    No student scans or manual entries received yet for this active session.
                   </div>
                 ) : (
                   attempts.map((attempt) => (
@@ -962,10 +992,6 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
                               second: '2-digit',
                             })}
                           </span>
-                          <span>•</span>
-                          <span>Distance: {Math.round(attempt.calculatedDistanceMeters)}m</span>
-                          <span>•</span>
-                          <span>GPS: ±{Math.round(attempt.reportedAccuracy)}m</span>
                           <span>•</span>
                           <span>{attempt.devicePlatform}</span>
                         </div>
@@ -1000,199 +1026,6 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
                   ))
                 )}
               </div>
-            </div>
-          </div>
-
-          {/* Official Centralized Attendance Register (Single Source of Truth) */}
-          <div className="bg-[#FAF3E3] border border-[#E3D2B4] rounded-lg overflow-hidden shadow-sm">
-            <div className="px-4 py-3 bg-[#165B33] text-white flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="font-serif font-bold text-xs flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-[#DF6A24]" />
-                  Centralized Attendance Register (attendancerecords)
-                </h3>
-                <div className="text-[11px] text-white/80 mt-0.5">
-                  Single source of truth in MongoDB · QR scans and teacher roll-call synchronized live every 3s
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={isFinalizing}
-                  onClick={handleFinalizeAttendance}
-                  className="inline-flex items-center gap-1 rounded bg-[#DF6A24] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#c95818] disabled:opacity-50 transition-colors shadow-sm"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  {isFinalizing ? 'Finalizing…' : 'Finalize Class (Mark Pending Absent)'}
-                </button>
-              </div>
-            </div>
-
-            {/* Stats Bar */}
-            {centralizedSummary && (
-              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 p-3 bg-white border-b border-[#E3D2B4] text-center text-xs">
-                <div className="p-2 bg-[#FFFDF8] rounded border border-[#E3D2B4]">
-                  <span className="text-[#6B5A4C] block text-[10px] font-semibold uppercase">Total Enrolled</span>
-                  <strong className="text-base font-bold text-[#241710]">{centralizedSummary.totalEnrolled}</strong>
-                </div>
-                <div className="p-2 bg-emerald-50 rounded border border-emerald-200">
-                  <span className="text-emerald-700 block text-[10px] font-semibold uppercase">Present</span>
-                  <strong className="text-base font-bold text-emerald-800">{centralizedSummary.presentCount}</strong>
-                </div>
-                <div className="p-2 bg-rose-50 rounded border border-rose-200">
-                  <span className="text-rose-700 block text-[10px] font-semibold uppercase">Absent</span>
-                  <strong className="text-base font-bold text-rose-800">{centralizedSummary.absentCount}</strong>
-                </div>
-                <div className="p-2 bg-amber-50 rounded border border-amber-200">
-                  <span className="text-amber-700 block text-[10px] font-semibold uppercase">Excused</span>
-                  <strong className="text-base font-bold text-amber-800">{centralizedSummary.excusedCount}</strong>
-                </div>
-                <div className="p-2 bg-slate-50 rounded border border-slate-200">
-                  <span className="text-slate-600 block text-[10px] font-semibold uppercase">Pending</span>
-                  <strong className="text-base font-bold text-slate-800">{centralizedSummary.pendingCount}</strong>
-                </div>
-                <div className="p-2 bg-emerald-50/70 rounded border border-emerald-300 flex flex-col justify-center">
-                  <span className="text-[#165B33] block text-[10px] font-semibold uppercase">Completion</span>
-                  <strong className="text-base font-bold text-[#165B33]">{centralizedSummary.completionPercentage}%</strong>
-                </div>
-              </div>
-            )}
-
-            {/* Register Table */}
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-[#FFFDF8] border-b border-[#E3D2B4] text-[#6B5A4C] font-semibold">
-                    <th className="py-2.5 px-3 w-36">USN</th>
-                    <th className="py-2.5 px-3">Student Name</th>
-                    <th className="py-2.5 px-3">Current Status</th>
-                    <th className="py-2.5 px-3">Recording Method</th>
-                    <th className="py-2.5 px-3 hidden sm:table-cell">Marked Time</th>
-                    <th className="py-2.5 px-3 text-right">Register Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E3D2B4]/60 bg-white">
-                  {centralizedRoster.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-6 px-3 text-center text-[#6B5A4C]">
-                        Loading unified student roster...
-                      </td>
-                    </tr>
-                  ) : (
-                    centralizedRoster.map((item) => {
-                      const isUpdating = updatingStudentId === item.studentId;
-                      const formattedTime = item.timestamp
-                        ? new Date(item.timestamp).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            second: '2-digit',
-                          })
-                        : '—';
-
-                      return (
-                        <tr key={item.studentId} className="hover:bg-[#FAF3E3]/40 transition-colors">
-                          <td className="py-2 px-3 font-mono font-bold text-[#241710] whitespace-nowrap">
-                            {item.studentIdentifier}
-                          </td>
-                          <td className="py-2 px-3 font-medium text-[#241710]">
-                            {item.studentName}
-                          </td>
-                          <td className="py-2 px-3 whitespace-nowrap">
-                            {item.status === 'Present' && (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                                PRESENT
-                              </span>
-                            )}
-                            {item.status === 'Absent' && (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-rose-100 text-rose-800 border border-rose-300">
-                                <XCircle className="w-3.5 h-3.5 text-rose-600" />
-                                ABSENT
-                              </span>
-                            )}
-                            {item.status === 'Excused' && (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800 border border-amber-300">
-                                <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                                EXCUSED
-                              </span>
-                            )}
-                            {item.status === 'Pending' && (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600 border border-dashed border-slate-300">
-                                <Clock className="w-3.5 h-3.5 text-slate-400" />
-                                NOT RECORDED
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 whitespace-nowrap">
-                            {item.verificationMethod === 'QR' && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold tracking-wide bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                <QrIcon className="w-3 h-3 text-emerald-600" />
-                                QR VERIFIED
-                              </span>
-                            )}
-                            {item.verificationMethod === 'Manual' && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold tracking-wide bg-blue-50 text-blue-800 border border-blue-200">
-                                <UserCheck className="w-3 h-3 text-blue-600" />
-                                MANUAL
-                              </span>
-                            )}
-                            {item.verificationMethod === 'None' && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium text-slate-400 bg-slate-50 border border-slate-200">
-                                <Clock className="w-3 h-3 text-slate-400" />
-                                PENDING
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 font-mono text-[11px] text-[#6B5A4C] hidden sm:table-cell whitespace-nowrap">
-                            {formattedTime}
-                          </td>
-                          <td className="py-2 px-3 text-right whitespace-nowrap">
-                            <div className="inline-flex rounded border border-[#E3D2B4] bg-[#FAF3E3] p-0.5">
-                              <button
-                                type="button"
-                                disabled={isUpdating}
-                                onClick={() => handleToggleSingleStatus(item.studentId, 'Present')}
-                                className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                                  item.status === 'Present'
-                                    ? 'bg-[#165B33] text-white shadow-sm'
-                                    : 'text-[#6B5A4C] hover:text-[#241710]'
-                                } disabled:opacity-50`}
-                              >
-                                Present
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isUpdating}
-                                onClick={() => handleToggleSingleStatus(item.studentId, 'Absent')}
-                                className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                                  item.status === 'Absent'
-                                    ? 'bg-[#B42318] text-white shadow-sm'
-                                    : 'text-[#6B5A4C] hover:text-[#241710]'
-                                } disabled:opacity-50`}
-                              >
-                                Absent
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isUpdating}
-                                onClick={() => handleToggleSingleStatus(item.studentId, 'Excused')}
-                                className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                                  item.status === 'Excused'
-                                    ? 'bg-[#DF6A24] text-white shadow-sm'
-                                    : 'text-[#6B5A4C] hover:text-[#241710]'
-                                } disabled:opacity-50`}
-                              >
-                                Excused
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
             </div>
           </div>
         </div>

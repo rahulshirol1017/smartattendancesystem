@@ -3,7 +3,9 @@ import {
   IdentificationCandidate,
   RecognitionModelId,
 } from '../src/shared/types.ts';
-import { getSecurityConfig } from './config.ts';
+import { getInfraConfig, getSecurityConfig } from './config.ts';
+import { perfMetrics } from './perfMetrics.ts';
+import { searchQdrantCandidates } from './qdrantService.ts';
 
 /**
  * Biometric Matching, Unknown/Ambiguity Rejection & Threshold Calibration Engine
@@ -310,5 +312,124 @@ export function evaluateThresholdMetrics(
     recommendedThreshold,
     eer,
     sweep,
+  };
+}
+
+export type HybridMatchingStrategy =
+  | 'in_memory_small_population'
+  | 'qdrant_hybrid'
+  | 'qdrant_fallback_in_memory';
+
+export interface HybridIdentificationResult {
+  status: 'IDENTIFIED' | 'UNKNOWN' | 'AMBIGUOUS';
+  matchedSubjectId: string | null;
+  matchedDisplayName?: string;
+  matchedSubject: EnrolledSubjectRecord | null;
+  topSimilarity: number | null;
+  secondSimilarity: number | null;
+  thresholdUsed: number;
+  candidates: IdentificationCandidate[];
+  reason: string | null;
+  matchingStrategy: HybridMatchingStrategy;
+  vectorSearchMs: number;
+  cosineMatchMs: number;
+  candidateCount: number;
+}
+
+/**
+ * Performance-Aware Hybrid 1:N Facial Identification
+ *
+ * - Small populations (< qdrantHybridMinSubjects): stays purely in-memory so zero
+ *   unnecessary vector DB network latency is added.
+ * - Larger populations (>= qdrantHybridMinSubjects): queries Qdrant for top-K candidate
+ *   subject IDs, then verifies them using the exact authoritative cosine + centroid engine
+ *   at the preserved 0.40 threshold and 0.05 ambiguity margin.
+ * - Automatically falls back to full in-memory identification if Qdrant is disabled,
+ *   unavailable, returns insufficient candidates, or produces an uncertain result.
+ */
+export async function identifyEnrolledSubjectHybrid(
+  liveDescriptor: number[],
+  subjects: EnrolledSubjectRecord[],
+  thresholdOverride?: number
+): Promise<HybridIdentificationResult> {
+  const secCfg = getSecurityConfig();
+  const infraCfg = getInfraConfig();
+  const unitLive = normalizeVector(liveDescriptor);
+  const threshold = thresholdOverride ?? secCfg.arcfaceCosineThreshold;
+
+  const compatibleSubjects = subjects.filter(
+    (s) =>
+      s.modelVersion === secCfg.expectedModelVersion &&
+      s.embeddingDim === unitLive.length &&
+      Array.isArray(s.embeddings) &&
+      s.embeddings.length > 0
+  );
+
+  const byId = new Map(compatibleSubjects.map((s) => [s.subjectId, s]));
+
+  // Small enrollment population -> retain fast direct in-memory matching
+  if (!infraCfg.qdrantEnabled || compatibleSubjects.length < infraCfg.qdrantHybridMinSubjects) {
+    const t0 = performance.now();
+    const res = identifyEnrolledSubject(unitLive, compatibleSubjects, threshold);
+    const cosineMatchMs = Number((performance.now() - t0).toFixed(3));
+    perfMetrics.record('cosineMatching', cosineMatchMs);
+    perfMetrics.incrementCounter('matcher_strategy_in_memory_small');
+    return {
+      ...res,
+      matchedSubject: res.matchedSubjectId ? byId.get(res.matchedSubjectId) || null : null,
+      matchingStrategy: 'in_memory_small_population',
+      vectorSearchMs: 0,
+      cosineMatchMs,
+      candidateCount: compatibleSubjects.length,
+    };
+  }
+
+  // Larger enrollment population -> Qdrant ANN candidate retrieval + exact verification
+  const qdrantRes = await searchQdrantCandidates(
+    unitLive,
+    secCfg.expectedModelVersion,
+    infraCfg.qdrantCandidateLimit
+  );
+
+  if (qdrantRes.ok && qdrantRes.candidates.length > 0) {
+    const candidateIds = new Set(qdrantRes.candidates.map((c) => c.studentId));
+    const candidateSubjects = compatibleSubjects.filter((s) => candidateIds.has(s.subjectId));
+
+    if (candidateSubjects.length > 0) {
+      const tCos0 = performance.now();
+      const verified = identifyEnrolledSubject(unitLive, candidateSubjects, threshold);
+      const cosineMatchMs = Number((performance.now() - tCos0).toFixed(3));
+      perfMetrics.record('cosineMatching', cosineMatchMs);
+
+      if (verified.status === 'IDENTIFIED' && verified.matchedSubjectId) {
+        perfMetrics.incrementCounter('matcher_strategy_qdrant_hybrid');
+        return {
+          ...verified,
+          matchedSubject: byId.get(verified.matchedSubjectId) || null,
+          matchingStrategy: 'qdrant_hybrid',
+          vectorSearchMs: qdrantRes.searchMs,
+          cosineMatchMs,
+          candidateCount: candidateSubjects.length,
+        };
+      }
+    }
+  }
+
+  // Uncertain candidate result, insufficient candidates, or Qdrant unavailable -> exact full fallback
+  const tFallback0 = performance.now();
+  const fallbackRes = identifyEnrolledSubject(unitLive, compatibleSubjects, threshold);
+  const cosineMatchMs = Number((performance.now() - tFallback0).toFixed(3));
+  perfMetrics.record('cosineMatching', cosineMatchMs);
+  perfMetrics.incrementCounter('matcher_strategy_qdrant_fallback');
+
+  return {
+    ...fallbackRes,
+    matchedSubject: fallbackRes.matchedSubjectId
+      ? byId.get(fallbackRes.matchedSubjectId) || null
+      : null,
+    matchingStrategy: 'qdrant_fallback_in_memory',
+    vectorSearchMs: qdrantRes.searchMs,
+    cosineMatchMs,
+    candidateCount: compatibleSubjects.length,
   };
 }

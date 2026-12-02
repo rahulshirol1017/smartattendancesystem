@@ -12,13 +12,14 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { StoredUser } from './server/seedData.ts';
-import { DataRepository } from './server/store.ts';
+import { DataRepository, StorageUnavailableError } from './server/store.ts';
 import { PasswordResetTokenModel } from './server/models.ts';
 import { syncBiometricsWithMongo } from './server/enrollmentStore.ts';
 import {
   validateSessionConflicts,
   validateTimetableEntryConflicts,
 } from './src/shared/conflictCheck.ts';
+import { checkSessionMarkEligibility } from './src/shared/sessionEligibility.ts';
 import {
   AcademicSection,
   AppNotification,
@@ -53,6 +54,8 @@ import {
   getAllEnrolledSubjects,
   getEnrolledSubject,
   listEnrolledSubjectsSummary,
+  previewBiometricVectorReconciliation,
+  reconcileBiometricVectorIndex,
   upsertEnrolledSubject,
 } from './server/enrollmentStore.ts';
 import {
@@ -60,6 +63,7 @@ import {
   evaluateFaceMatch,
   evaluateThresholdMetrics,
   identifyEnrolledSubject,
+  identifyEnrolledSubjectHybrid,
   validateDescriptorVector,
 } from './server/biometricMatcher.ts';
 import {
@@ -75,8 +79,22 @@ import {
   detectFacesScrfd,
   evaluateServerFaceQuality,
   extractArcFaceEmbeddingServer,
+  preloadServerModels,
   runTrustedServerVerificationInference,
 } from './server/serverInference.ts';
+import { getInfraConfig } from './server/config.ts';
+import { perfMetrics } from './server/perfMetrics.ts';
+import {
+  CACHE_TTLS,
+  RedisKeys,
+  cacheGet,
+  cacheSet,
+  closeRedisCache,
+  getRedisStatus,
+  initRedisCache,
+  pingRedisLive,
+} from './server/redisCache.ts';
+import { getQdrantStatus } from './server/qdrantService.ts';
 import {
   deployModelVersion,
   getActiveModelVersion,
@@ -433,15 +451,65 @@ const upload = multer({
   },
 });
 
+async function getVerifiedActiveStudentIds(): Promise<Set<string> | undefined> {
+  if (repo.getStorageMode() === 'mongodb_unavailable') {
+    return undefined;
+  }
+  try {
+    const users = await repo.listAllUsers();
+    const ids = new Set<string>();
+    for (const u of users) {
+      if (u.role === 'student' && u.accountStatus === 'Active') {
+        ids.add(u.identifier.toUpperCase());
+        ids.add(u.id.toUpperCase());
+      }
+    }
+    return ids;
+  } catch {
+    return undefined;
+  }
+}
+
+async function syncAuthoritativeBiometricsAndVectors(): Promise<void> {
+  const verifiedIds = await getVerifiedActiveStudentIds();
+  await syncBiometricsWithMongo(verifiedIds);
+  if (verifiedIds && verifiedIds.size > 0) {
+    await reconcileBiometricVectorIndex(verifiedIds).catch(() => {});
+  }
+}
+
 async function startServer(): Promise<void> {
+  repo.setOnMongoReconnected(async () => {
+    await syncAuthoritativeBiometricsAndVectors();
+  });
   await repo.initialize();
-  await syncBiometricsWithMongo();
+  await initRedisCache();
+  await syncAuthoritativeBiometricsAndVectors();
 
   const app = express();
   app.use(express.json({ limit: '5mb' }));
   app.use(cookieParser());
 
-  // Health-check endpoints for Render / cloud monitoring
+  // Enforce strict authoritative MongoDB Atlas persistence in cloud production (never silently fall back to local storage)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/') && req.path !== '/api/health') {
+      try {
+        repo.assertAuthoritativeStorageAvailable();
+      } catch (err) {
+        if (err instanceof StorageUnavailableError) {
+          res.status(503).json({
+            error: err.message,
+            code: 'MONGODB_UNAVAILABLE',
+            storageMode: repo.getStorageMode(),
+          });
+          return;
+        }
+      }
+    }
+    next();
+  });
+
+  // Health-check endpoints for Railway / cloud monitoring
   app.get('/health', (_req: Request, res: Response) => {
     res.status(200).json({
       status: 'ok',
@@ -450,13 +518,33 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.status(200).json({
-      status: 'ok',
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const infraCfg = getInfraConfig();
+    const [mongoHealth, redisHealth, qdrantHealth] = await Promise.all([
+      repo.checkMongoLiveHealth(),
+      pingRedisLive(),
+      getQdrantStatus(),
+    ]);
+    const mongoUnavailableInProd = repo.isStrictMongoRequired() && !mongoHealth.connected;
+    res.status(mongoUnavailableInProd ? 503 : 200).json({
+      status: mongoUnavailableInProd ? 'degraded' : 'ok',
+      environment: infraCfg.isCloudProduction ? 'production' : 'local',
       uptime: Math.round(process.uptime()),
       timestamp: new Date().toISOString(),
       storageMode: repo.getStorageMode(),
-      mongoConnected: Boolean(mongoose.connection && mongoose.connection.readyState === 1),
+      mongoConnected: mongoHealth.connected,
+      connections: {
+        mongodb: mongoHealth.status,
+        redis: redisHealth.status,
+        qdrant: qdrantHealth.status,
+      },
+      redis: { enabled: redisHealth.enabled, connected: redisHealth.connected },
+      qdrant: {
+        enabled: qdrantHealth.enabled,
+        connected: qdrantHealth.connected,
+        collection: qdrantHealth.collection,
+        collectionReady: qdrantHealth.collectionReady,
+      },
     });
   });
 
@@ -1283,20 +1371,58 @@ async function startServer(): Promise<void> {
   // ROLE- AND SECTION-ISOLATED BOOTSTRAP ENDPOINT
   // ============================================================================
   app.get('/api/bootstrap', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const reqStart = performance.now();
     const user = req.user!;
-    const policy = await repo.getPolicy();
-    const allSections = await repo.getSections();
-    const allSubjects = await repo.getSubjects();
-    const allAssignments = await repo.getFacultyAssignments();
-    const allSessions = await repo.getAllSessions();
-    const allTimetable = await repo.getTimetable();
-    const notifications = await repo.getNotificationsForUser(user.id);
+    await repo.ensureTodayTimetableSessions();
+
+    const cacheKey = RedisKeys.dashboardBootstrap(user.role, user.id);
+    const cachedBootstrap = await cacheGet<Record<string, unknown>>(cacheKey);
+    if (cachedBootstrap) {
+      perfMetrics.record('bootstrapTotal', performance.now() - reqStart);
+      res.json(cachedBootstrap);
+      return;
+    }
+
+    const dbLoadStart = performance.now();
+    const sendAndCache = (payload: Record<string, unknown>) => {
+      perfMetrics.record('mongoDbRetrieve', performance.now() - dbLoadStart);
+      cacheSet(cacheKey, payload, CACHE_TTLS.DASHBOARD_SUMMARY).catch(() => {});
+      perfMetrics.record('bootstrapTotal', performance.now() - reqStart);
+      res.json(payload);
+    };
+
+    const [
+      policy,
+      allSections,
+      allSubjects,
+      allAssignments,
+      allSessions,
+      allTimetable,
+      notifications,
+    ] = await Promise.all([
+      repo.getPolicy(),
+      repo.getSections(),
+      repo.getSubjects(),
+      repo.getFacultyAssignments(),
+      repo.getAllSessions(),
+      repo.getTimetable(),
+      repo.getNotificationsForUser(user.id),
+    ]);
 
     if (user.role === 'student') {
       // Strictly enforce section isolation on the server:
       // Student sees ONLY their assigned section's timetable, active subjects, and sessions,
       // plus any historical sessions where they personally have a preserved AttendanceRecord.
-      const myRecords = await repo.getRecordsForStudent(user.id);
+      const [myRecords, corrections, auditLogs, allQrSessions, deviceBinding, allStudentChallenges] =
+        await Promise.all([
+          repo.getRecordsForStudent(user.id),
+          repo.getCorrectionsForStudent(user.id),
+          repo.getAuditLogsForStudent(user.id),
+          repo.listQrSessions(),
+          repo.getDeviceBindingByStudent(user.id),
+          repo.listRandomVerifications(undefined, user.id),
+        ]);
+
       const historicalClassIds = new Set(myRecords.map((r) => r.classId));
       const historicalSubjectIds = new Set(myRecords.map((r) => r.subjectId));
       const historicalSectionIds = new Set(myRecords.map((r) => r.sectionId));
@@ -1336,10 +1462,6 @@ async function startServer(): Promise<void> {
         ? allTimetable.filter((t) => t.sectionId === mySectionId && t.status === 'Active')
         : [];
 
-      const corrections = await repo.getCorrectionsForStudent(user.id);
-      const auditLogs = await repo.getAuditLogsForStudent(user.id);
-
-      const allQrSessions = await repo.listQrSessions();
       const activeQrSessions = allQrSessions
         .filter(
           (s) => s.status === 'ACTIVE' && s.sectionId === mySectionId && Date.now() <= s.sessionExpiresAt
@@ -1348,12 +1470,11 @@ async function startServer(): Promise<void> {
           ...s,
           currentQrToken: '', // Token is strictly never exposed in student bootstrap JSON
         }));
-      const deviceBinding = await repo.getDeviceBindingByStudent(user.id);
-      const studentChallenges = (await repo.listRandomVerifications(undefined, user.id)).filter(
+      const studentChallenges = allStudentChallenges.filter(
         (c) => c.status === 'PENDING' && new Date(c.expiresAt).getTime() > Date.now()
       );
 
-      res.json({
+      sendAndCache({
         user,
         policy,
         storageMode: repo.getStorageMode(),
@@ -1410,14 +1531,22 @@ async function startServer(): Promise<void> {
       const visibleSubjects = allSubjects.filter((s) => authorizedSubjectIds.has(s.id));
       const visibleClassIds = new Set(visibleClasses.map((c) => c.id));
 
-      const allRecords = await repo.getAllRecords();
+      const [allRecords, allUsers, allCorrections, allAudits, facultyQrSessions, facultyChallenges] =
+        await Promise.all([
+          repo.getAllRecords(),
+          repo.listAllUsers(),
+          repo.getAllCorrections(),
+          repo.getAllAuditLogs(),
+          repo.listQrSessions(user.id),
+          repo.listRandomVerifications(),
+        ]);
+
       const visibleRecords = allRecords.filter(
         (r) =>
           visibleClassIds.has(r.classId) ||
           assignedPairKeys.has(`${r.sectionId}::${r.subjectId}`)
       );
 
-      const allUsers = await repo.listAllUsers();
       const studentIdsWithRecords = new Set(visibleRecords.map((r) => r.studentId));
       const authorizedStudents = allUsers.filter(
         (u) =>
@@ -1430,7 +1559,6 @@ async function startServer(): Promise<void> {
         (u) => u.role === 'faculty' && u.accountStatus === 'Active'
       );
 
-      const allCorrections = await repo.getAllCorrections();
       const visibleCorrections = allCorrections.filter((c) => {
         const cls = allSessions.find((s) => s.id === c.classId);
         return isFacultyAuthorizedForPair(
@@ -1442,7 +1570,6 @@ async function startServer(): Promise<void> {
         );
       });
 
-      const allAudits = await repo.getAllAuditLogs();
       const visibleAudits = allAudits.filter(
         (a) =>
           a.actorId === user.id ||
@@ -1454,13 +1581,11 @@ async function startServer(): Promise<void> {
         (t) => t.facultyId === user.id && t.status === 'Active'
       );
 
-      const facultyQrSessions = await repo.listQrSessions(user.id);
       const activeQrSessions = facultyQrSessions.filter(
         (s) => s.status === 'ACTIVE' && Date.now() <= s.sessionExpiresAt
       );
-      const facultyChallenges = await repo.listRandomVerifications();
 
-      res.json({
+      sendAndCache({
         user,
         policy,
         storageMode: repo.getStorageMode(),
@@ -1483,16 +1608,26 @@ async function startServer(): Promise<void> {
     }
 
     // Administrator: Full Institutional Dataset
-    const allRecords = await repo.getAllRecords();
-    const allCorrections = await repo.getAllCorrections();
-    const allAudits = await repo.getAllAuditLogs();
-    const allUsers = await repo.listAllUsers();
+    const [
+      allRecords,
+      allCorrections,
+      allAudits,
+      allUsers,
+      allQrSessions,
+      allDeviceBindings,
+      allAttempts,
+    ] = await Promise.all([
+      repo.getAllRecords(),
+      repo.getAllCorrections(),
+      repo.getAllAuditLogs(),
+      repo.listAllUsers(),
+      repo.listQrSessions(),
+      repo.listDeviceBindings(),
+      repo.getAllAttendanceAttempts(),
+    ]);
     const facultyDirectory = allUsers.filter((u) => u.role === 'faculty');
-    const allQrSessions = await repo.listQrSessions();
-    const allDeviceBindings = await repo.listDeviceBindings();
-    const allAttempts = await repo.getAllAttendanceAttempts();
 
-    res.json({
+    sendAndCache({
       user,
       policy,
       storageMode: repo.getStorageMode(),
@@ -1549,6 +1684,14 @@ async function startServer(): Promise<void> {
       if (session.status === 'Cancelled' || session.status === 'Rescheduled') {
         res.status(400).json({
           error: `Cannot mark attendance for a ${session.status.toLowerCase()} class session.`,
+        });
+        return;
+      }
+
+      const elig = checkSessionMarkEligibility(session);
+      if (!elig.eligible) {
+        res.status(403).json({
+          error: elig.reason || 'This class session is no longer eligible for normal attendance marking.',
         });
         return;
       }
@@ -1713,6 +1856,19 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const targetSession = await repo.getClassById(classId);
+      if (!targetSession) {
+        res.status(404).json({ error: 'Class session not found.' });
+        return;
+      }
+      const elig = checkSessionMarkEligibility(targetSession);
+      if (!elig.eligible) {
+        res.status(403).json({
+          error: elig.reason || 'This class session is no longer eligible for normal attendance marking.',
+        });
+        return;
+      }
+
       try {
         const result = await repo.createOrUpdateAttendanceRecord({
           classId,
@@ -1756,6 +1912,19 @@ async function startServer(): Promise<void> {
 
       if (!classId) {
         res.status(400).json({ error: 'classId is required to finalize class attendance.' });
+        return;
+      }
+
+      const targetSession = await repo.getClassById(classId);
+      if (!targetSession) {
+        res.status(404).json({ error: 'Class session not found.' });
+        return;
+      }
+      const elig = checkSessionMarkEligibility(targetSession);
+      if (!elig.eligible) {
+        res.status(403).json({
+          error: elig.reason || 'This class session is no longer eligible for normal attendance finalization.',
+        });
         return;
       }
 
@@ -1810,7 +1979,7 @@ async function startServer(): Promise<void> {
         endTime?: string;
         topic?: string;
         classroom?: string;
-        status?: 'Conducted' | 'Cancelled';
+        status?: 'Scheduled' | 'Conducted' | 'Cancelled';
         attendance?: Array<{ studentId: string; status: 'Present' | 'Absent' | 'Excused' }>;
       };
 
@@ -1819,6 +1988,25 @@ async function startServer(): Promise<void> {
           error: 'Academic section, subject, class date, and lecture topic are required.',
         });
         return;
+      }
+
+      if (status !== 'Cancelled') {
+        const elig = checkSessionMarkEligibility({
+          date,
+          startTime: startTime || '09:00',
+          endTime: endTime || '09:55',
+          status: 'Scheduled',
+          attendanceSubmitted: false,
+          approvalStatus: 'Approved',
+        });
+        if (!elig.eligible) {
+          res.status(403).json({
+            error:
+              elig.reason ||
+              'Backdated or outside-window attendance marking is not permitted. Historical changes require the Attendance Correction workflow.',
+          });
+          return;
+        }
       }
 
       const sec = await repo.getSectionById(sectionId);
@@ -1840,7 +2028,10 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Guard against duplicate conducted session on exact same section, subject, date, and period
+      const sessionStatus: ClassSessionStatus =
+        status === 'Cancelled' ? 'Cancelled' : status === 'Scheduled' ? 'Scheduled' : 'Conducted';
+
+      // Guard against duplicate session on exact same section, subject, date, and period
       const existingSessions = await repo.getAllSessions();
       const normPeriod = period?.trim() || 'Period 1 (09:00 - 09:55)';
       const dupSession = existingSessions.find(
@@ -1858,6 +2049,21 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (sessionStatus === 'Scheduled') {
+        const openSession = existingSessions.find(
+          (s) =>
+            s.sectionId === sec.id &&
+            s.subjectId === subj.id &&
+            s.date === date &&
+            s.period === normPeriod &&
+            s.status === 'Scheduled'
+        );
+        if (openSession) {
+          res.status(200).json({ session: openSession, recordsCreated: 0 });
+          return;
+        }
+      }
+
       const matchingAssign = assignments.find(
         (a) => a.status === 'Active' && a.sectionId === sec.id && a.subjectId === subj.id
       );
@@ -1867,7 +2073,6 @@ async function startServer(): Promise<void> {
       const actualFacName = actor.role === 'faculty' ? actor.name : scheduledFacName;
 
       const classId = `cls-${sec.id}-${subj.code.toLowerCase()}-${Date.now()}`;
-      const sessionStatus: ClassSessionStatus = status === 'Cancelled' ? 'Cancelled' : 'Conducted';
       const now = new Date().toISOString();
 
       const newSession: ClassSession = {
@@ -4693,8 +4898,19 @@ async function startServer(): Promise<void> {
 
     const attempts = await repo.listAttendanceAttempts(session.id);
     const verifications = await repo.listRandomVerifications(session.id);
+    let roster: unknown[] | undefined;
+    let summary: unknown | undefined;
+    if (user.role !== 'student' && session.classId) {
+      try {
+        const unified = await repo.getClassAttendanceRoster(session.classId);
+        roster = unified.roster;
+        summary = unified.summary;
+      } catch {
+        // Fallback if linked class session not found
+      }
+    }
     const sessionResponse = user.role === 'student' ? { ...session, currentQrToken: '' } : session;
-    res.json({ session: sessionResponse, attempts, verifications });
+    res.json({ session: sessionResponse, attempts, verifications, roster, summary });
   });
 
   // Refresh dynamic QR code token (called every 5 seconds by teacher UI)
@@ -5233,7 +5449,10 @@ async function startServer(): Promise<void> {
           });
           return;
         }
+        const scrfdStart = performance.now();
         const faces = await detectFacesScrfd(frame);
+        const scrfdMs = Math.round(performance.now() - scrfdStart);
+        perfMetrics.record('scrfdInference', scrfdMs);
         if (faces.length === 0) {
           res.json({
             matched: false,
@@ -5261,9 +5480,12 @@ async function startServer(): Promise<void> {
           return;
         }
 
+        const arcStart = performance.now();
         const liveEmbedding = await extractArcFaceEmbeddingServer(frame, faces[0].kps);
+        const arcfaceMs = Math.round(performance.now() - arcStart);
+        perfMetrics.record('arcfaceExtraction', arcfaceMs);
 
-        // 1:N Search across actual enrolled facial references
+        // Hybrid 1:N Search across actual enrolled facial references (in-memory for small cohorts, Qdrant candidate retrieval + exact verification at scale)
         const allEnrolled = getAllEnrolledSubjects();
         if (allEnrolled.length === 0) {
           res.json({
@@ -5274,25 +5496,20 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        let bestMatch: { subject: EnrolledSubjectRecord; similarity: number } | null = null;
-        for (const subj of allEnrolled) {
-          if (!subj.embeddings || subj.embeddings.length === 0) continue;
-          const evalRes = evaluateFaceMatch(liveEmbedding, subj.embeddings, 0.40);
-          if (evalRes.faceMatch === 'MATCH') {
-            if (!bestMatch || (evalRes.cosineSimilarity ?? 0) > bestMatch.similarity) {
-              bestMatch = { subject: subj, similarity: evalRes.cosineSimilarity ?? 0 };
-            }
-          }
-        }
-
-        if (!bestMatch) {
+        const hybridMatch = await identifyEnrolledSubjectHybrid(liveEmbedding, allEnrolled, 0.40);
+        if (hybridMatch.status !== 'IDENTIFIED' || !hybridMatch.matchedSubject) {
           res.json({
             matched: false,
-            status: 'NO_USER_FOUND',
-            message: 'No User Found',
+            status: hybridMatch.status === 'AMBIGUOUS' ? 'AMBIGUOUS_MATCH' : 'NO_USER_FOUND',
+            message: hybridMatch.status === 'AMBIGUOUS' ? (hybridMatch.reason || 'Ambiguous match') : 'No User Found',
           });
           return;
         }
+
+        const bestMatch = {
+          subject: hybridMatch.matchedSubject,
+          similarity: hybridMatch.topSimilarity ?? 0,
+        };
 
         const matchedUsn = bestMatch.subject.subjectId;
         const expectedUsn = sessVal.studentId !== 'AUTO_IDENTIFY' ? sessVal.studentId : '';
@@ -5318,6 +5535,13 @@ async function startServer(): Promise<void> {
           studentName: bestMatch.subject.displayName || matchedUsn,
           similarity: Math.round(bestMatch.similarity * 1000) / 1000,
           message: `Identity confirmed: ${bestMatch.subject.displayName || matchedUsn} (${matchedUsn})`,
+          timingMetrics: {
+            scrfdMs,
+            arcfaceMs,
+            vectorSearchMs: hybridMatch.vectorSearchMs,
+            cosineMatchMs: hybridMatch.cosineMatchMs,
+            matchingStrategy: hybridMatch.matchingStrategy,
+          },
         });
       } catch (err) {
         res.status(500).json({
@@ -5409,18 +5633,17 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        // Step C: 1:N Facial Identification against enrolled database
+        // Step C: Hybrid 1:N Facial Identification against enrolled database (Qdrant candidate filter at scale + authoritative 0.40 cosine verification)
         const allEnrolled = getAllEnrolledSubjects();
-        let bestEnrolledMatch: { subject: EnrolledSubjectRecord; similarity: number } | null = null;
-        for (const subj of allEnrolled) {
-          if (!subj.embeddings || subj.embeddings.length === 0) continue;
-          const evalRes = evaluateFaceMatch(inferenceRes.liveEmbedding, subj.embeddings, 0.40);
-          if (evalRes.faceMatch === 'MATCH') {
-            if (!bestEnrolledMatch || (evalRes.cosineSimilarity ?? 0) > bestEnrolledMatch.similarity) {
-              bestEnrolledMatch = { subject: subj, similarity: evalRes.cosineSimilarity ?? 0 };
-            }
-          }
-        }
+        const hybridMatch = await identifyEnrolledSubjectHybrid(
+          inferenceRes.liveEmbedding,
+          allEnrolled,
+          0.40
+        );
+        const bestEnrolledMatch =
+          hybridMatch.status === 'IDENTIFIED' && hybridMatch.matchedSubject
+            ? { subject: hybridMatch.matchedSubject, similarity: hybridMatch.topSimilarity ?? 0 }
+            : null;
 
         // If no enrolled identity matches, return "No User Found"
         if (!bestEnrolledMatch) {
@@ -5591,7 +5814,10 @@ async function startServer(): Promise<void> {
         };
         submitParams.student = publicStudent;
 
+        const persistStart = performance.now();
         const result = await repo.submitQrAttendanceAttempt(submitParams);
+        const attendancePersistMs = Math.round(performance.now() - persistStart);
+        perfMetrics.record('attendancePersistence', attendancePersistMs);
         pendingAttendanceScans.delete(verificationSessionId);
 
         const signedRes = signVerificationResult({
@@ -5623,6 +5849,13 @@ async function startServer(): Promise<void> {
           detectionMs: detMs,
           embeddingMs: embMs,
           verificationMs: verMs,
+          scrfdMs: inferenceRes.latencyMetrics?.scrfdMs ?? detMs,
+          arcfaceMs: inferenceRes.latencyMetrics?.arcfaceMs ?? embMs,
+          livenessMs: inferenceRes.latencyMetrics?.livenessMs ?? 0,
+          vectorSearchMs: hybridMatch.vectorSearchMs,
+          cosineMatchMs: hybridMatch.cosineMatchMs,
+          attendancePersistMs,
+          matchingStrategy: hybridMatch.matchingStrategy,
           totalMs: Math.max(totalMs, verMs),
         };
 
@@ -5649,7 +5882,8 @@ async function startServer(): Promise<void> {
         });
       } catch (err) {
         console.error('[Finalize Attendance Error]', err);
-        res.status(500).json({
+        const statusCode = err instanceof StorageUnavailableError ? 503 : 500;
+        res.status(statusCode).json({
           success: false,
           classification: 'REJECTED',
           message: err instanceof Error ? err.message : 'Internal error during facial verification and attendance recording.',
@@ -5783,7 +6017,10 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const cosStart = performance.now();
       const matchEval = evaluateFaceMatch(inferenceRes.liveEmbedding, enrolledRef.embeddings, 0.40);
+      const cosineMatchMs = Number((performance.now() - cosStart).toFixed(3));
+      perfMetrics.record('cosineMatching', cosineMatchMs);
       const isVerified = matchEval.faceMatch === 'MATCH';
 
       const signedRes = signVerificationResult({
@@ -5808,6 +6045,7 @@ async function startServer(): Promise<void> {
 
       let persistedRecord: AttendanceRecord | undefined;
       let persistedAttempt: AttendanceSubmissionAttempt | undefined;
+      let attendancePersistMs = 0;
 
       const targetSessionId = qrSessionId || sessVal.qrSessionId;
       if (isVerified && (targetSessionId || pendingAttendanceScans.has(verificationSessionId))) {
@@ -5828,7 +6066,10 @@ async function startServer(): Promise<void> {
               devicePlatform: 'Web Browser',
               browserName: 'Verified Browser',
             };
+            const persistStart = performance.now();
             const attResult = await repo.submitQrAttendanceAttempt(submitParams);
+            attendancePersistMs = Math.round(performance.now() - persistStart);
+            perfMetrics.record('attendancePersistence', attendancePersistMs);
             persistedRecord = attResult.record;
             persistedAttempt = attResult.attempt;
             pendingAttendanceScans.delete(verificationSessionId);
@@ -5843,6 +6084,11 @@ async function startServer(): Promise<void> {
         detectionMs: inferenceRes.latencyMetrics?.detectionLatencyMs ?? 35,
         embeddingMs: inferenceRes.latencyMetrics?.embeddingLatencyMs ?? 25,
         verificationMs: inferenceRes.latencyMetrics?.verificationLatencyMs ?? 65,
+        scrfdMs: inferenceRes.latencyMetrics?.scrfdMs ?? (inferenceRes.latencyMetrics?.detectionLatencyMs ?? 35),
+        arcfaceMs: inferenceRes.latencyMetrics?.arcfaceMs ?? (inferenceRes.latencyMetrics?.embeddingLatencyMs ?? 25),
+        livenessMs: inferenceRes.latencyMetrics?.livenessMs ?? 0,
+        cosineMatchMs,
+        attendancePersistMs,
         totalMs: Math.max(totalMs, inferenceRes.latencyMetrics?.verificationLatencyMs ?? 65),
       };
 
@@ -6013,6 +6259,94 @@ async function startServer(): Promise<void> {
         return;
       }
       res.json({ deleted: true, subjectId: req.params.subjectId });
+    }
+  );
+
+  app.get(
+    '/api/admin/facial/qdrant/reconcile/preview',
+    requireAuth,
+    requireRoles('admin'),
+    async (_req: Request, res: Response) => {
+      try {
+        const verifiedIds = await getVerifiedActiveStudentIds();
+        const preview = await previewBiometricVectorReconciliation(verifiedIds);
+        res.json(preview);
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          message: err instanceof Error ? err.message : 'Failed to generate reconciliation preview.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/facial/qdrant/reconcile',
+    requireAuth,
+    requireRoles('admin'),
+    async (req: Request, res: Response) => {
+      try {
+        const previewOnly = Boolean((req.body as { previewOnly?: boolean } | undefined)?.previewOnly);
+        const verifiedIds = await getVerifiedActiveStudentIds();
+        if (previewOnly) {
+          const preview = await previewBiometricVectorReconciliation(verifiedIds);
+          res.json({ previewOnly: true, preview });
+          return;
+        }
+        const result = await reconcileBiometricVectorIndex(verifiedIds);
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          message: err instanceof Error ? err.message : 'Qdrant reconciliation failed.',
+        });
+      }
+    }
+  );
+
+  const buildAdminInfraReport = async () => {
+    const infra = getInfraConfig();
+    const [mongoHealth, redisHealth, qdrantHealth] = await Promise.all([
+      repo.checkMongoLiveHealth(),
+      pingRedisLive(),
+      getQdrantStatus(),
+    ]);
+    return {
+      environment: infra.isCloudProduction ? 'production' : 'local',
+      strictMongoRequired: infra.strictMongoRequired,
+      storageMode: repo.getStorageMode(),
+      mongoConnected: mongoHealth.connected,
+      connections: {
+        mongodb: mongoHealth,
+        redis: redisHealth,
+        qdrant: qdrantHealth,
+      },
+      redis: redisHealth,
+      qdrant: qdrantHealth,
+      config: {
+        qdrantCollection: infra.qdrantCollection,
+        qdrantHybridMinSubjects: infra.qdrantHybridMinSubjects,
+        qdrantCandidateLimit: infra.qdrantCandidateLimit,
+      },
+      performance: perfMetrics.getSnapshot(),
+    };
+  };
+
+  app.get(
+    '/api/admin/infra/performance',
+    requireAuth,
+    requireRoles('admin'),
+    async (_req: Request, res: Response) => {
+      res.json(await buildAdminInfraReport());
+    }
+  );
+
+  app.get(
+    '/api/admin/infra/status',
+    requireAuth,
+    requireRoles('admin'),
+    async (_req: Request, res: Response) => {
+      res.json(await buildAdminInfraReport());
     }
   );
 
@@ -6519,21 +6853,29 @@ async function startServer(): Promise<void> {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[VTU Smart Attendance] Server listening on http://0.0.0.0:${PORT}`);
+    // Preload SCRFD & ArcFace ONNX sessions asynchronously to eliminate cold-start verification latency
+    preloadServerModels().catch((err) =>
+      console.warn('[ServerInference] Preload warning:', err instanceof Error ? err.message : String(err))
+    );
   });
 
-  // Graceful shutdown handling for Render container restarts
+  // Graceful shutdown handling for local & container restarts
   const gracefulShutdown = (signal: string) => {
     console.log(`[VTU Smart Attendance] Received ${signal}. Shutting down gracefully...`);
     server.close(() => {
       console.log('[VTU Smart Attendance] HTTP server closed.');
-      if (mongoose.connection && mongoose.connection.readyState !== 0) {
-        mongoose.connection.close(false).finally(() => {
-          console.log('[VTU Smart Attendance] MongoDB connection closed.');
-          process.exit(0);
+      closeRedisCache()
+        .catch(() => {})
+        .finally(() => {
+          if (mongoose.connection && mongoose.connection.readyState !== 0) {
+            mongoose.connection.close(false).finally(() => {
+              console.log('[VTU Smart Attendance] MongoDB connection closed.');
+              process.exit(0);
+            });
+          } else {
+            process.exit(0);
+          }
         });
-      } else {
-        process.exit(0);
-      }
     });
     setTimeout(() => {
       console.error('[VTU Smart Attendance] Forced shutdown after timeout.');

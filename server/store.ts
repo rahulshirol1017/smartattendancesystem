@@ -3,6 +3,10 @@ import fs from 'fs';
 import mongoose from 'mongoose';
 import path from 'path';
 import {
+  checkSessionMarkEligibility,
+  getKolkataNowParts,
+} from '../src/shared/sessionEligibility.ts';
+import {
   AcademicSectionModel,
   AttendanceRecordModel,
   AttendanceSubmissionAttemptModel,
@@ -47,9 +51,36 @@ import {
   UserRole,
   VerificationClassification,
 } from '../src/shared/types.ts';
+import {
+  CACHE_TTLS,
+  RedisKeys,
+  cacheDelete,
+  cacheDeleteByPrefix,
+  cacheGet,
+  cacheSet,
+  getOrSetCache,
+  invalidateAcademicCatalogCaches,
+  invalidateRosterCaches,
+  invalidateSessionAndDashboardCaches,
+} from './redisCache.ts';
+import { getInfraConfig } from './config.ts';
+
+export class StorageUnavailableError extends Error {
+  public readonly statusCode = 503;
+  constructor(message: string) {
+    super(message);
+    this.name = 'StorageUnavailableError';
+  }
+}
 
 export class DataRepository {
-  private mode: 'mongodb' | 'local_sandbox' = 'local_sandbox';
+  private mode: 'mongodb' | 'local_sandbox' | 'mongodb_unavailable' = 'local_sandbox';
+  private strictMongoRequired = false;
+  private mongoInitError: string | null = null;
+  private mongoSeeded = false;
+  private mongoReconnectTimer: ReturnType<typeof setInterval> | null = null;
+  private mongoReconnectInFlight = false;
+  private onMongoReconnected?: () => Promise<void>;
   private localDbPath: string;
   private uploadDir: string;
   private state: SeedDatabaseBundle;
@@ -62,31 +93,186 @@ export class DataRepository {
     this.state = buildInitialSeedData();
   }
 
-  public getStorageMode(): 'mongodb' | 'local_sandbox' {
+  public getStorageMode(): 'mongodb' | 'local_sandbox' | 'mongodb_unavailable' {
     return this.mode;
+  }
+
+  public isStrictMongoRequired(): boolean {
+    return this.strictMongoRequired;
+  }
+
+  public getMongoError(): string | null {
+    return this.mongoInitError;
   }
 
   public getUploadDir(): string {
     return this.uploadDir;
   }
 
+  public assertAuthoritativeStorageAvailable(): void {
+    if (
+      (this.strictMongoRequired || this.mode === 'mongodb' || this.mode === 'mongodb_unavailable') &&
+      (!mongoose.connection || mongoose.connection.readyState !== 1)
+    ) {
+      throw new StorageUnavailableError(
+        'Authoritative MongoDB Atlas database is unavailable. Operation cannot proceed without permanent persistence.'
+      );
+    }
+  }
+
+  public async checkMongoLiveHealth(): Promise<{
+    status: 'CONNECTED' | 'DISCONNECTED' | 'LOCAL_SANDBOX';
+    connected: boolean;
+    mode: string;
+    latencyMs: number | null;
+    collectionsVerified: boolean;
+    lastError: string | null;
+  }> {
+    if (this.mode === 'local_sandbox' && !this.strictMongoRequired) {
+      return {
+        status: 'LOCAL_SANDBOX',
+        connected: false,
+        mode: this.mode,
+        latencyMs: null,
+        collectionsVerified: false,
+        lastError: this.mongoInitError,
+      };
+    }
+
+    if (!mongoose.connection || mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
+      return {
+        status: 'DISCONNECTED',
+        connected: false,
+        mode: this.mode,
+        latencyMs: null,
+        collectionsVerified: false,
+        lastError: this.mongoInitError || 'Mongoose connection is not in ready state.',
+      };
+    }
+
+    const t0 = performance.now();
+    try {
+      await Promise.race([
+        mongoose.connection.db.admin().ping(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('MongoDB Atlas ping timed out')), 1500)
+        ),
+      ]);
+      const cols = await mongoose.connection.db.listCollections({}, { nameOnly: true }).toArray();
+      const latencyMs = Number((performance.now() - t0).toFixed(2));
+      this.mongoInitError = null;
+      if (this.mode === 'mongodb_unavailable') {
+        this.mode = 'mongodb';
+      }
+      return {
+        status: 'CONNECTED',
+        connected: true,
+        mode: this.mode,
+        latencyMs,
+        collectionsVerified: cols.length > 0,
+        lastError: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.mongoInitError = msg;
+      return {
+        status: 'DISCONNECTED',
+        connected: false,
+        mode: this.mode,
+        latencyMs: Number((performance.now() - t0).toFixed(2)),
+        collectionsVerified: false,
+        lastError: msg,
+      };
+    }
+  }
+
+  public setOnMongoReconnected(cb: () => Promise<void>): void {
+    this.onMongoReconnected = cb;
+  }
+
+  private startMongoReconnectLoop(mongoUri: string): void {
+    if (this.mongoReconnectTimer) return;
+    this.mongoReconnectTimer = setInterval(async () => {
+      if (this.mode === 'mongodb' && mongoose.connection.readyState === 1) {
+        if (this.mongoReconnectTimer) {
+          clearInterval(this.mongoReconnectTimer);
+          this.mongoReconnectTimer = null;
+        }
+        return;
+      }
+      if (this.mongoReconnectInFlight) return;
+      this.mongoReconnectInFlight = true;
+      try {
+        await mongoose.connect(mongoUri, {
+          serverSelectionTimeoutMS: 4000,
+          connectTimeoutMS: 4000,
+        });
+        this.mode = 'mongodb';
+        this.mongoInitError = null;
+        if (!this.mongoSeeded) {
+          await this.seedMongoIfEmpty();
+          this.mongoSeeded = true;
+        }
+        console.log('[VTU Smart Attendance] Reconnected to MongoDB Atlas via Mongoose.');
+        if (this.mongoReconnectTimer) {
+          clearInterval(this.mongoReconnectTimer);
+          this.mongoReconnectTimer = null;
+        }
+        if (this.onMongoReconnected) {
+          await this.onMongoReconnected().catch(() => {});
+        }
+      } catch (err) {
+        this.mongoInitError = err instanceof Error ? err.message : String(err);
+      } finally {
+        this.mongoReconnectInFlight = false;
+      }
+    }, 15_000);
+    if (typeof this.mongoReconnectTimer.unref === 'function') {
+      this.mongoReconnectTimer.unref();
+    }
+  }
+
   public async initialize(): Promise<void> {
     ensureSampleEvidenceFiles(this.uploadDir);
+
+    const infraCfg = getInfraConfig();
+    this.strictMongoRequired = infraCfg.strictMongoRequired;
 
     const mongoUri = (process.env.MONGODB_URI || process.env.MONGO_URI)?.trim();
     if (mongoUri) {
       try {
-        await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 5000 });
+        await mongoose.connect(mongoUri, {
+          serverSelectionTimeoutMS: 5000,
+          connectTimeoutMS: 5000,
+        });
         this.mode = 'mongodb';
+        this.mongoInitError = null;
         await this.seedMongoIfEmpty();
+        this.mongoSeeded = true;
         console.log('[VTU Smart Attendance] Connected to MongoDB Atlas via Mongoose.');
         return;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.mongoInitError = msg;
+        if (this.strictMongoRequired) {
+          this.mode = 'mongodb_unavailable';
+          console.error(
+            '[CRITICAL] MongoDB Atlas connection failed. Local sandbox fallback is disabled (authoritative MongoDB required):',
+            msg
+          );
+          this.startMongoReconnectLoop(mongoUri);
+          return;
+        }
         console.warn(
-          '[VTU Smart Attendance] MongoDB connection unavailable; falling back to local persistent sandbox:',
-          err instanceof Error ? err.message : String(err)
+          '[VTU Smart Attendance] MongoDB connection unavailable; falling back to local persistent sandbox (explicit opt-in):',
+          msg
         );
       }
+    } else if (this.strictMongoRequired) {
+      this.mode = 'mongodb_unavailable';
+      this.mongoInitError = 'MONGODB_URI is not configured while strict MongoDB mode is enabled.';
+      console.error(`[CRITICAL] ${this.mongoInitError}`);
+      return;
     }
 
     this.mode = 'local_sandbox';
@@ -150,7 +336,7 @@ export class DataRepository {
   }
 
   private persistLocal(): void {
-    if (this.mode !== 'local_sandbox') return;
+    if (this.mode !== 'local_sandbox' || this.strictMongoRequired) return;
     const dir = path.dirname(this.localDbPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -241,6 +427,11 @@ export class DataRepository {
       await StudentDeviceBindingModel.insertMany(fresh.deviceBindings);
       await AttendanceSubmissionAttemptModel.insertMany(fresh.attendanceAttempts);
       await RandomInClassVerificationModel.insertMany(fresh.randomVerifications);
+      await Promise.all([
+        invalidateRosterCaches(),
+        invalidateAcademicCatalogCaches(),
+        invalidateSessionAndDashboardCaches(),
+      ]);
       return;
     }
 
@@ -250,6 +441,11 @@ export class DataRepository {
       users: [...fresh.users, ...liveUsers],
     };
     this.persistLocal();
+    await Promise.all([
+      invalidateRosterCaches(),
+      invalidateAcademicCatalogCaches(),
+      invalidateSessionAndDashboardCaches(),
+    ]);
   }
 
   public toPublicUser(u: StoredUser): UserProfile {
@@ -282,19 +478,19 @@ export class DataRepository {
   // --- Sections ---
 
   public async getSections(): Promise<AcademicSection[]> {
-    if (this.mode === 'mongodb') {
-      const docs = await AcademicSectionModel.find({}).lean();
-      return docs as unknown as AcademicSection[];
-    }
-    return this.state.sections;
+    const { value } = await getOrSetCache(RedisKeys.sections, CACHE_TTLS.SECTIONS, async () => {
+      if (this.mode === 'mongodb') {
+        const docs = await AcademicSectionModel.find({}).lean();
+        return docs as unknown as AcademicSection[];
+      }
+      return this.state.sections;
+    });
+    return value;
   }
 
   public async getSectionById(id: string): Promise<AcademicSection | null> {
-    if (this.mode === 'mongodb') {
-      const doc = await AcademicSectionModel.findOne({ id }).lean();
-      return (doc as unknown as AcademicSection) || null;
-    }
-    return this.state.sections.find((s) => s.id === id) || null;
+    const all = await this.getSections();
+    return all.find((s) => s.id === id) || null;
   }
 
   public async createSection(sec: AcademicSection): Promise<AcademicSection> {
@@ -313,10 +509,14 @@ export class DataRepository {
     }
     if (this.mode === 'mongodb') {
       await AcademicSectionModel.create(sec);
+      await invalidateAcademicCatalogCaches();
+      await invalidateRosterCaches();
       return sec;
     }
     this.state.sections.push(sec);
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
+    await invalidateRosterCaches();
     return sec;
   }
 
@@ -330,12 +530,16 @@ export class DataRepository {
         { $set: updates },
         { new: true }
       ).lean();
+      await invalidateAcademicCatalogCaches();
+      await invalidateRosterCaches(id);
       return (doc as unknown as AcademicSection) || null;
     }
     const idx = this.state.sections.findIndex((s) => s.id === id);
     if (idx === -1) return null;
     this.state.sections[idx] = { ...this.state.sections[idx], ...updates };
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
+    await invalidateRosterCaches(id);
     return this.state.sections[idx];
   }
 
@@ -386,20 +590,39 @@ export class DataRepository {
   }
 
   public async listAllUsers(): Promise<UserProfile[]> {
-    if (this.mode === 'mongodb') {
-      const docs = await UserModel.find({}).lean();
-      return (docs as unknown as StoredUser[]).map((u) => this.toPublicUser(u));
-    }
-    return this.state.users.map((u) => this.toPublicUser(u));
+    const { value } = await getOrSetCache(RedisKeys.usersPublic, CACHE_TTLS.USERS_PUBLIC, async () => {
+      if (this.mode === 'mongodb') {
+        const docs = await UserModel.find({}).lean();
+        return (docs as unknown as StoredUser[]).map((u) => this.toPublicUser(u));
+      }
+      return this.state.users.map((u) => this.toPublicUser(u));
+    });
+    return value;
+  }
+
+  public async getSectionRoster(sectionId: string): Promise<UserProfile[]> {
+    const { value } = await getOrSetCache(
+      RedisKeys.sectionRoster(sectionId),
+      CACHE_TTLS.SECTION_ROSTER,
+      async () => {
+        const all = await this.listAllUsers();
+        return all.filter(
+          (u) => u.role === 'student' && u.sectionId === sectionId && u.accountStatus === 'Active'
+        );
+      }
+    );
+    return value;
   }
 
   public async createUser(newUser: StoredUser): Promise<UserProfile> {
     if (this.mode === 'mongodb') {
       await UserModel.create(newUser);
+      await invalidateRosterCaches(newUser.sectionId);
       return this.toPublicUser(newUser);
     }
     this.state.users.push(newUser);
     this.persistLocal();
+    await invalidateRosterCaches(newUser.sectionId);
     return this.toPublicUser(newUser);
   }
 
@@ -407,10 +630,12 @@ export class DataRepository {
     if (newUsers.length === 0) return [];
     if (this.mode === 'mongodb') {
       await UserModel.insertMany(newUsers);
+      await invalidateRosterCaches();
       return newUsers.map((u) => this.toPublicUser(u));
     }
     this.state.users.push(...newUsers);
     this.persistLocal();
+    await invalidateRosterCaches();
     return newUsers.map((u) => this.toPublicUser(u));
   }
 
@@ -424,12 +649,15 @@ export class DataRepository {
         { $set: updates },
         { new: true }
       ).lean();
+      await invalidateRosterCaches(updates.sectionId);
       return doc ? this.toPublicUser(doc as unknown as StoredUser) : null;
     }
     const idx = this.state.users.findIndex((u) => u.id === id);
     if (idx === -1) return null;
+    const prevSec = this.state.users[idx].sectionId;
     this.state.users[idx] = { ...this.state.users[idx], ...updates };
     this.persistLocal();
+    await invalidateRosterCaches(updates.sectionId || prevSec);
     return this.toPublicUser(this.state.users[idx]);
   }
 
@@ -441,22 +669,27 @@ export class DataRepository {
   // --- Policy ---
 
   public async getPolicy(): Promise<InstitutionalPolicy> {
-    if (this.mode === 'mongodb') {
-      const doc = await PolicyModel.findOne({ id: 'policy-default' }).lean();
-      if (doc) {
-        const p = doc as unknown as InstitutionalPolicy;
-        p.teacherHostRadiusMeters = p.teacherHostRadiusMeters ? Math.max(10, Math.min(50, p.teacherHostRadiusMeters)) : 15;
-        p.qrRefreshSeconds = 5;
-        p.enforceDeviceRegistration = false;
-        return p;
+    const { value } = await getOrSetCache(RedisKeys.policy, CACHE_TTLS.POLICY, async () => {
+      if (this.mode === 'mongodb') {
+        const doc = await PolicyModel.findOne({ id: 'policy-default' }).lean();
+        if (doc) {
+          const p = doc as unknown as InstitutionalPolicy;
+          p.teacherHostRadiusMeters = p.teacherHostRadiusMeters
+            ? Math.max(10, Math.min(50, p.teacherHostRadiusMeters))
+            : 15;
+          p.qrRefreshSeconds = 5;
+          p.enforceDeviceRegistration = false;
+          return p;
+        }
       }
-    }
-    this.state.policy.teacherHostRadiusMeters = this.state.policy.teacherHostRadiusMeters
-      ? Math.max(10, Math.min(50, this.state.policy.teacherHostRadiusMeters))
-      : 15;
-    this.state.policy.qrRefreshSeconds = 5;
-    this.state.policy.enforceDeviceRegistration = false;
-    return this.state.policy;
+      this.state.policy.teacherHostRadiusMeters = this.state.policy.teacherHostRadiusMeters
+        ? Math.max(10, Math.min(50, this.state.policy.teacherHostRadiusMeters))
+        : 15;
+      this.state.policy.qrRefreshSeconds = 5;
+      this.state.policy.enforceDeviceRegistration = false;
+      return this.state.policy;
+    });
+    return value;
   }
 
   public async updatePolicy(
@@ -506,40 +739,44 @@ export class DataRepository {
     if (this.mode === 'mongodb') {
       await PolicyModel.findOneAndUpdate({ id: 'policy-default' }, updated, { upsert: true });
       await AuditLogModel.create(auditEntry);
+      await invalidateAcademicCatalogCaches();
       return updated;
     }
 
     this.state.policy = updated;
     this.state.auditLogs.unshift(auditEntry);
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
     return updated;
   }
 
   // --- Subjects ---
 
   public async getSubjects(): Promise<SubjectItem[]> {
-    if (this.mode === 'mongodb') {
-      const docs = await SubjectModel.find({}).lean();
-      return docs as unknown as SubjectItem[];
-    }
-    return this.state.subjects;
+    const { value } = await getOrSetCache(RedisKeys.subjects, CACHE_TTLS.SUBJECTS, async () => {
+      if (this.mode === 'mongodb') {
+        const docs = await SubjectModel.find({}).lean();
+        return docs as unknown as SubjectItem[];
+      }
+      return this.state.subjects;
+    });
+    return value;
   }
 
   public async getSubjectById(id: string): Promise<SubjectItem | null> {
-    if (this.mode === 'mongodb') {
-      const doc = await SubjectModel.findOne({ id }).lean();
-      return (doc as unknown as SubjectItem) || null;
-    }
-    return this.state.subjects.find((s) => s.id === id) || null;
+    const all = await this.getSubjects();
+    return all.find((s) => s.id === id) || null;
   }
 
   public async createSubject(subj: SubjectItem): Promise<SubjectItem> {
     if (this.mode === 'mongodb') {
       await SubjectModel.create(subj);
+      await invalidateAcademicCatalogCaches();
       return subj;
     }
     this.state.subjects.push(subj);
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
     return subj;
   }
 
@@ -553,23 +790,32 @@ export class DataRepository {
         { $set: updates },
         { new: true }
       ).lean();
+      await invalidateAcademicCatalogCaches();
       return (updated as unknown as SubjectItem) || null;
     }
     const idx = this.state.subjects.findIndex((s) => s.id === subjectId);
     if (idx === -1) return null;
     this.state.subjects[idx] = { ...this.state.subjects[idx], ...updates };
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
     return this.state.subjects[idx];
   }
 
   // --- Faculty Assignments ---
 
   public async getFacultyAssignments(): Promise<FacultyAssignment[]> {
-    if (this.mode === 'mongodb') {
-      const docs = await FacultyAssignmentModel.find({}).lean();
-      return docs as unknown as FacultyAssignment[];
-    }
-    return this.state.facultyAssignments;
+    const { value } = await getOrSetCache(
+      RedisKeys.assignments,
+      CACHE_TTLS.ASSIGNMENTS,
+      async () => {
+        if (this.mode === 'mongodb') {
+          const docs = await FacultyAssignmentModel.find({}).lean();
+          return docs as unknown as FacultyAssignment[];
+        }
+        return this.state.facultyAssignments;
+      }
+    );
+    return value;
   }
 
   public async createFacultyAssignment(fa: FacultyAssignment): Promise<FacultyAssignment> {
@@ -589,10 +835,12 @@ export class DataRepository {
     }
     if (this.mode === 'mongodb') {
       await FacultyAssignmentModel.create(fa);
+      await invalidateAcademicCatalogCaches();
       return fa;
     }
     this.state.facultyAssignments.push(fa);
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
     return fa;
   }
 
@@ -606,32 +854,39 @@ export class DataRepository {
         { $set: updates },
         { new: true }
       ).lean();
+      await invalidateAcademicCatalogCaches();
       return (doc as unknown as FacultyAssignment) || null;
     }
     const idx = this.state.facultyAssignments.findIndex((x) => x.id === id);
     if (idx === -1) return null;
     this.state.facultyAssignments[idx] = { ...this.state.facultyAssignments[idx], ...updates };
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
     return this.state.facultyAssignments[idx];
   }
 
   // --- Timetable ---
 
   public async getTimetable(): Promise<TimetableEntry[]> {
-    if (this.mode === 'mongodb') {
-      const docs = await TimetableEntryModel.find({}).lean();
-      return docs as unknown as TimetableEntry[];
-    }
-    return this.state.timetable;
+    const { value } = await getOrSetCache(RedisKeys.timetable, CACHE_TTLS.TIMETABLE, async () => {
+      if (this.mode === 'mongodb') {
+        const docs = await TimetableEntryModel.find({}).lean();
+        return docs as unknown as TimetableEntry[];
+      }
+      return this.state.timetable;
+    });
+    return value;
   }
 
   public async createTimetableEntry(entry: TimetableEntry): Promise<TimetableEntry> {
     if (this.mode === 'mongodb') {
       await TimetableEntryModel.create(entry);
+      await invalidateAcademicCatalogCaches();
       return entry;
     }
     this.state.timetable.push(entry);
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
     return entry;
   }
 
@@ -645,24 +900,28 @@ export class DataRepository {
         { $set: updates },
         { new: true }
       ).lean();
+      await invalidateAcademicCatalogCaches();
       return (doc as unknown as TimetableEntry) || null;
     }
     const idx = this.state.timetable.findIndex((t) => t.id === id);
     if (idx === -1) return null;
     this.state.timetable[idx] = { ...this.state.timetable[idx], ...updates };
     this.persistLocal();
+    await invalidateAcademicCatalogCaches();
     return this.state.timetable[idx];
   }
 
   public async deleteTimetableEntry(id: string): Promise<boolean> {
     if (this.mode === 'mongodb') {
       const res = await TimetableEntryModel.deleteOne({ id });
+      if (res.deletedCount > 0) await invalidateAcademicCatalogCaches();
       return res.deletedCount > 0;
     }
     const before = this.state.timetable.length;
     this.state.timetable = this.state.timetable.filter((t) => t.id !== id);
     if (this.state.timetable.length !== before) {
       this.persistLocal();
+      await invalidateAcademicCatalogCaches();
       return true;
     }
     return false;
@@ -671,29 +930,109 @@ export class DataRepository {
   // --- Class Sessions & Attendance Records ---
 
   public async getAllSessions(): Promise<ClassSession[]> {
-    if (this.mode === 'mongodb') {
-      const docs = await ClassSessionModel.find({}).lean();
-      return docs as unknown as ClassSession[];
-    }
-    return this.state.classes;
+    const { value } = await getOrSetCache(RedisKeys.sessionsAll, CACHE_TTLS.SESSIONS_ALL, async () => {
+      if (this.mode === 'mongodb') {
+        const docs = await ClassSessionModel.find({}).lean();
+        return docs as unknown as ClassSession[];
+      }
+      return this.state.classes;
+    });
+    return value;
   }
 
   public async getClassById(classId: string): Promise<ClassSession | null> {
-    if (this.mode === 'mongodb') {
-      const doc = await ClassSessionModel.findOne({ id: classId }).lean();
-      return (doc as unknown as ClassSession) || null;
-    }
-    return this.state.classes.find((c) => c.id === classId) || null;
+    const all = await this.getAllSessions();
+    return all.find((c) => c.id === classId) || null;
   }
 
   public async createClassSession(session: ClassSession): Promise<ClassSession> {
     if (this.mode === 'mongodb') {
       await ClassSessionModel.create(session);
+      await invalidateSessionAndDashboardCaches();
       return session;
     }
     this.state.classes.unshift(session);
     this.persistLocal();
+    await invalidateSessionAndDashboardCaches();
     return session;
+  }
+
+  public async ensureTodayTimetableSessions(): Promise<void> {
+    const now = new Date();
+    const kolkata = getKolkataNowParts(now);
+    const seedMarkerKey = RedisKeys.todaySeeded(kolkata.dateStr);
+    const alreadySeeded = await cacheGet<boolean>(seedMarkerKey);
+    if (alreadySeeded) return;
+
+    const weekday = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'long',
+    }).format(now);
+
+    const timetable = await this.getTimetable();
+    const todayEntries = timetable.filter(
+      (t) =>
+        t.status === 'Active' &&
+        t.dayOfWeek === weekday &&
+        t.upcomingStatus !== 'Cancelled' &&
+        t.upcomingStatus !== 'Rescheduled'
+    );
+    if (todayEntries.length === 0) {
+      await cacheSet(seedMarkerKey, true, CACHE_TTLS.TODAY_SEED_MARKER);
+      return;
+    }
+
+    const existingSessions = await this.getAllSessions();
+    const subjects = await this.getSubjects();
+    const subjectMap = new Map(subjects.map((s) => [s.id, s]));
+
+    for (const entry of todayEntries) {
+      const exists = existingSessions.some(
+        (c) =>
+          c.date === kolkata.dateStr &&
+          (c.timetableEntryId === entry.id ||
+            (c.sectionId === entry.sectionId &&
+              c.subjectId === entry.subjectId &&
+              c.startTime === entry.startTime))
+      );
+      if (exists) continue;
+
+      const subj = subjectMap.get(entry.subjectId);
+      const newSess: ClassSession = {
+        id: `cls-tt-${entry.id}-${kolkata.dateStr}`,
+        sectionId: entry.sectionId,
+        sectionDisplayName: entry.sectionDisplayName,
+        subjectId: entry.subjectId,
+        subjectCode: entry.subjectCode || subj?.code,
+        subjectName: entry.subjectName || subj?.name,
+        timetableEntryId: entry.id,
+        date: kolkata.dateStr,
+        period: entry.period,
+        startTime: entry.startTime,
+        endTime: entry.endTime,
+        durationHours: 1,
+        topic: `${entry.subjectName || subj?.name || 'Lecture'} (${entry.period})`,
+        sessionType: 'Regular',
+        status: 'Scheduled',
+        scheduledFacultyId: entry.facultyId,
+        scheduledFacultyName: entry.facultyName,
+        facultyId: entry.facultyId,
+        facultyName: entry.facultyName,
+        isSubstitute: false,
+        classroom: entry.classroom || 'LH-101',
+        batch: entry.batch || 'All',
+        attendanceSubmitted: false,
+        approvalStatus: 'Approved',
+        createdBy: 'system-timetable',
+        isDemo: false,
+      };
+      try {
+        await this.createClassSession(newSess);
+      } catch {
+        // Ignore race condition duplicate creation
+      }
+    }
+    await cacheSet(seedMarkerKey, true, CACHE_TTLS.TODAY_SEED_MARKER);
   }
 
   public async updateClassSession(
@@ -706,12 +1045,14 @@ export class DataRepository {
         { $set: updates },
         { new: true }
       ).lean();
+      await invalidateSessionAndDashboardCaches();
       return (doc as unknown as ClassSession) || null;
     }
     const idx = this.state.classes.findIndex((c) => c.id === classId);
     if (idx === -1) return null;
     this.state.classes[idx] = { ...this.state.classes[idx], ...updates };
     this.persistLocal();
+    await invalidateSessionAndDashboardCaches();
     return this.state.classes[idx];
   }
 
@@ -868,6 +1209,7 @@ export class DataRepository {
     conflictReason?: string;
     actionTaken: 'CREATED' | 'UPDATED' | 'BLOCKED_CONFLICT';
   }> {
+    this.assertAuthoritativeStorageAvailable();
     const classSession = await this.getClassById(params.classId);
     if (!classSession) {
       throw new Error(`Class session ${params.classId} not found.`);
@@ -899,14 +1241,17 @@ export class DataRepository {
 
     const now = new Date().toISOString();
 
-    // 1. Conflict Policy: If student scans QR, but teacher ALREADY manually marked them Absent or Excused
+    // 1. Conflict Policy & Source Preservation
     if (existingRecord) {
       if (params.isQrVerification) {
         if (
-          (existingRecord.status === 'Absent' || existingRecord.status === 'Excused') &&
-          existingRecord.recordSource === 'Faculty Register'
+          existingRecord.recordSource === 'Faculty Register' &&
+          (existingRecord.status === 'Absent' ||
+            existingRecord.status === 'Excused' ||
+            classSession.attendanceSubmitted ||
+            classSession.status === 'Conducted')
         ) {
-          // Do not silently overwrite teacher's manual marking!
+          // Do not silently overwrite teacher's manual or finalized status!
           return {
             record: existingRecord,
             conflictDetected: true,
@@ -914,7 +1259,7 @@ export class DataRepository {
             actionTaken: 'BLOCKED_CONFLICT',
           };
         }
-        // If already present, return existing
+        // If already present (either QR or Manual), return existing record preserving its original source
         if (existingRecord.status === 'Present') {
           return {
             record: existingRecord,
@@ -922,6 +1267,17 @@ export class DataRepository {
             actionTaken: 'UPDATED',
           };
         }
+      } else if (existingRecord.status === params.status) {
+        // Teacher saved or clicked the same status already recorded (e.g., Present via QR):
+        // preserve original recordSource ('QR Geoverified' vs 'Faculty Register') without fabricating/overwriting
+        await this.checkAndAutoCloseQrSessionIfClassCompleted(classSession.id).catch((err) =>
+          console.warn('Could not check auto-close for class:', err)
+        );
+        return {
+          record: existingRecord,
+          conflictDetected: false,
+          actionTaken: 'UPDATED',
+        };
       }
 
       // Teacher manual update or QR update if allowed
@@ -991,6 +1347,11 @@ export class DataRepository {
         evidenceReference: `Class ${classSession.id} (${params.recordSource})`,
         timestamp: now,
       });
+
+      await this.checkAndAutoCloseQrSessionIfClassCompleted(classSession.id).catch((err) =>
+        console.warn('Could not check auto-close for class:', err)
+      );
+      await invalidateSessionAndDashboardCaches();
 
       return {
         record: updatedRecord,
@@ -1085,11 +1446,212 @@ export class DataRepository {
       timestamp: now,
     });
 
+    await this.checkAndAutoCloseQrSessionIfClassCompleted(classSession.id).catch((err) =>
+      console.warn('Could not check auto-close for class:', err)
+    );
+    await invalidateSessionAndDashboardCaches();
+
     return {
       record: newRecord,
       conflictDetected: false,
       actionTaken: 'CREATED',
     };
+  }
+
+  public async recordManualAttemptInQrSession(
+    classId: string,
+    params: {
+      studentId: string;
+      studentName: string;
+      studentIdentifier: string;
+      status: 'Present' | 'Absent' | 'Excused';
+    }
+  ): Promise<void> {
+    const classSession = await this.getClassById(classId);
+    if (!classSession) return;
+
+    // Find any active QR session for this class or section/subject
+    const allQrSessions = await this.listQrSessions();
+    const activeQrSession = allQrSessions.find(
+      (s) =>
+        s.status === 'ACTIVE' &&
+        (s.classId === classId ||
+          (s.sectionId === classSession.sectionId && s.subjectId === classSession.subjectId))
+    );
+    if (!activeQrSession) return;
+
+    const now = Date.now();
+    const classification: VerificationClassification =
+      params.status === 'Present' || params.status === 'Excused' ? 'VERIFIED' : 'REJECTED';
+    const rejectionReason =
+      params.status === 'Absent' ? 'Marked Absent via Faculty Register' : undefined;
+
+    const attempt: AttendanceSubmissionAttempt = {
+      id: `att-man-${params.studentId}-${activeQrSession.id}`,
+      sessionId: activeQrSession.id,
+      studentId: params.studentId,
+      studentName: params.studentName,
+      studentIdentifier: params.studentIdentifier,
+      sectionId: classSession.sectionId,
+      sectionDisplayName: classSession.sectionDisplayName,
+      subjectId: classSession.subjectId,
+      subjectCode: classSession.subjectCode || 'SUBJECT',
+      subjectName: classSession.subjectName || classSession.topic,
+      facultyId: activeQrSession.facultyId,
+      submittedAt: new Date(now).toISOString(),
+      serverTimestamp: now,
+      qrTokenReference: 'FACULTY_REGISTER',
+      reportedLatitude: activeQrSession.hostLatitude || 0,
+      reportedLongitude: activeQrSession.hostLongitude || 0,
+      reportedAccuracy: 1,
+      calculatedDistanceMeters: 0,
+      isWithinRadius: true,
+      isAccuracyAcceptable: true,
+      deviceFingerprint: 'FACULTY_PORTAL',
+      devicePlatform: 'Faculty Manual Register',
+      deviceStatus: 'Registered',
+      classification,
+      rejectionOrReviewReason: rejectionReason,
+      suspiciousSignals: [],
+      attendanceRecordCreated: true,
+    };
+
+    if (this.mode === 'mongodb') {
+      await AttendanceSubmissionAttemptModel.findOneAndUpdate(
+        { sessionId: activeQrSession.id, studentId: params.studentId },
+        { $set: attempt },
+        { upsert: true, new: true }
+      );
+    } else {
+      const idx = this.state.attendanceAttempts.findIndex(
+        (a) => a.sessionId === activeQrSession.id && a.studentId === params.studentId
+      );
+      if (idx >= 0) {
+        this.state.attendanceAttempts[idx] = attempt;
+      } else {
+        this.state.attendanceAttempts.unshift(attempt);
+      }
+      this.persistLocal();
+    }
+
+    // Update verified / rejected counts on the QR session
+    const attempts = await this.listAttendanceAttempts(activeQrSession.id);
+    const verifiedCount = attempts.filter((a) => a.classification === 'VERIFIED').length;
+    const rejectedCount = attempts.filter((a) => a.classification === 'REJECTED').length;
+
+    if (this.mode === 'mongodb') {
+      await QRAttendanceSessionModel.updateOne(
+        { id: activeQrSession.id },
+        { $set: { verifiedCount, rejectedCount } }
+      );
+    } else {
+      const liveQr = this.state.qrSessions.find((s) => s.id === activeQrSession.id);
+      if (liveQr) {
+        liveQr.verifiedCount = verifiedCount;
+        liveQr.rejectedCount = rejectedCount;
+        this.persistLocal();
+      }
+    }
+    await invalidateSessionAndDashboardCaches(activeQrSession.id);
+  }
+
+  public async checkAndAutoCloseQrSessionIfClassCompleted(classId: string): Promise<boolean> {
+    const classSession = await this.getClassById(classId);
+    if (!classSession) return false;
+
+    // 1. Get all active enrolled students for this section
+    const enrolledStudents = await this.getSectionRoster(classSession.sectionId);
+    if (enrolledStudents.length === 0) return false;
+
+    // 2. Get all records for this class session from attendancerecords
+    const records = await this.getRecordsForClass(classId);
+    const recordsByStudent = new Map<string, AttendanceRecord>(records.map((r) => [r.studentId, r]));
+
+    // 3. Verify EVERY enrolled student has a finalized status (Present, Absent, or Excused)
+    const allFinalized = enrolledStudents.every((stu) => {
+      const rec = recordsByStudent.get(stu.id);
+      return (
+        rec &&
+        (rec.status === 'Present' || rec.status === 'Absent' || rec.status === 'Excused')
+      );
+    });
+
+    if (!allFinalized) {
+      return false; // Safety: Do not close if even one student is pending!
+    }
+
+    const now = new Date().toISOString();
+
+    // 4. Close any active QR session for this class or section/subject
+    const allQrSessions = await this.listQrSessions();
+    const targetQrSessions = allQrSessions.filter(
+      (s) =>
+        s.status === 'ACTIVE' &&
+        (s.classId === classId ||
+          (s.sectionId === classSession.sectionId && s.subjectId === classSession.subjectId))
+    );
+
+    if (this.mode === 'mongodb') {
+      await QRAttendanceSessionModel.updateMany(
+        {
+          $or: [
+            { classId: classId, status: 'ACTIVE' },
+            { sectionId: classSession.sectionId, subjectId: classSession.subjectId, status: 'ACTIVE' },
+          ],
+        },
+        { $set: { status: 'CLOSED', closedAt: now } }
+      );
+    } else {
+      for (const qs of this.state.qrSessions) {
+        if (
+          qs.status === 'ACTIVE' &&
+          (qs.classId === classId ||
+            (qs.sectionId === classSession.sectionId && qs.subjectId === classSession.subjectId))
+        ) {
+          qs.status = 'CLOSED';
+          qs.closedAt = now;
+        }
+      }
+      this.persistLocal();
+    }
+
+    // 5. Update ClassSession to Conducted and attendanceSubmitted: true
+    await this.updateClassSession(classId, {
+      status: 'Conducted',
+      attendanceSubmitted: true,
+    });
+
+    // 6. Log audit event
+    await this.appendAuditLog({
+      id: `aud-autoclose-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      category: 'CLASS_SESSION',
+      attendanceRecordId: `class-${classId}`,
+      sectionId: classSession.sectionId,
+      sectionDisplayName: classSession.sectionDisplayName,
+      subjectId: classSession.subjectId,
+      subjectCode: classSession.subjectCode || 'SUBJECT',
+      subjectName: classSession.subjectName || classSession.topic,
+      classId: classSession.id,
+      classDate: classSession.date,
+      classPeriod: classSession.period,
+      studentId: 'ALL_ENROLLED_STUDENTS',
+      studentName: 'Complete Cohort',
+      studentIdentifier: `${enrolledStudents.length} Students`,
+      previousValue: 'ACTIVE',
+      newValue: 'CLOSED',
+      previousVersion: 0,
+      newVersion: 1,
+      action: 'QR_SESSION_AUTO_CLOSED_CLASS_COMPLETED',
+      actorId: 'system',
+      actorName: 'Automated Attendance Manager',
+      actorRole: 'admin',
+      reason: `All ${enrolledStudents.length} enrolled students in ${classSession.sectionDisplayName} have finalized attendance statuses (Present/Absent/Excused). Dynamic QR session automatically closed.`,
+      evidenceReference: `Class ${classId}`,
+      timestamp: now,
+    });
+
+    await invalidateSessionAndDashboardCaches();
+    return true;
   }
 
   public async finalizeClassAttendance(params: {
@@ -1104,18 +1666,14 @@ export class DataRepository {
     totalEnrolled: number;
     classSession: ClassSession;
   }> {
+    this.assertAuthoritativeStorageAvailable();
     const classSession = await this.getClassById(params.classId);
     if (!classSession) {
       throw new Error(`Class session ${params.classId} not found.`);
     }
 
     // Find all active enrolled students for this section
-    const enrolledStudents = (await this.listAllUsers()).filter(
-      (u) =>
-        u.role === 'student' &&
-        u.sectionId === classSession.sectionId &&
-        u.accountStatus === 'Active'
-    );
+    const enrolledStudents = await this.getSectionRoster(classSession.sectionId);
 
     // Get all existing records for this class
     const existingRecords = await this.getRecordsForClass(params.classId);
@@ -1203,6 +1761,8 @@ export class DataRepository {
       evidenceReference: `Class ${classSession.id} (${classSession.sessionType})`,
       timestamp: now,
     });
+
+    await invalidateSessionAndDashboardCaches();
 
     return {
       finalizedCount,
@@ -1371,6 +1931,7 @@ export class DataRepository {
     topicUpdate?: string,
     actor?: { id: string; name: string; role: string }
   ): Promise<ClassSession> {
+    this.assertAuthoritativeStorageAvailable();
     const existing = await this.getClassById(sessionId);
     if (!existing) {
       throw new Error('Class session not found.');
@@ -1409,11 +1970,13 @@ export class DataRepository {
     newSession: ClassSession,
     newRecords: AttendanceRecord[]
   ): Promise<void> {
+    this.assertAuthoritativeStorageAvailable();
     if (this.mode === 'mongodb') {
       await ClassSessionModel.create(newSession);
       if (newRecords.length > 0) {
         await AttendanceRecordModel.insertMany(newRecords);
       }
+      await invalidateSessionAndDashboardCaches();
       return;
     }
     for (const nr of newRecords) {
@@ -1430,13 +1993,16 @@ export class DataRepository {
     this.state.classes.unshift(newSession);
     this.state.records.push(...newRecords);
     this.persistLocal();
+    await invalidateSessionAndDashboardCaches();
   }
 
   public async insertAttendanceRecord(record: AttendanceRecord): Promise<AttendanceRecord> {
+    this.assertAuthoritativeStorageAvailable();
     const sessId = record.attendanceSessionId || record.classId;
     record.attendanceSessionId = sessId;
     if (this.mode === 'mongodb') {
       await AttendanceRecordModel.create(record);
+      await invalidateSessionAndDashboardCaches();
       return record;
     }
     const dup = this.state.records.find(
@@ -1447,6 +2013,7 @@ export class DataRepository {
     }
     this.state.records.push(record);
     this.persistLocal();
+    await invalidateSessionAndDashboardCaches();
     return record;
   }
 
@@ -1513,6 +2080,7 @@ export class DataRepository {
         );
       }
       if (notif) await NotificationModel.create(notif);
+      await invalidateSessionAndDashboardCaches();
       return reqItem;
     }
 
@@ -1523,6 +2091,7 @@ export class DataRepository {
     }
     if (notif) this.state.notifications.unshift(notif);
     this.persistLocal();
+    await invalidateSessionAndDashboardCaches();
     return reqItem;
   }
 
@@ -1564,6 +2133,7 @@ export class DataRepository {
       } finally {
         if (session) session.endSession();
       }
+      await invalidateSessionAndDashboardCaches();
       return updated;
     }
 
@@ -1589,6 +2159,7 @@ export class DataRepository {
       this.state.notifications.unshift(options.notification);
     }
     this.persistLocal();
+    await invalidateSessionAndDashboardCaches();
     return updated;
   }
 
@@ -1664,6 +2235,7 @@ export class DataRepository {
       } else {
         await NotificationModel.updateMany({ recipientId: userId }, { $set: { read: true } });
       }
+      await cacheDeleteByPrefix('vtu:cache:dashboard:');
       return;
     }
     for (const n of this.state.notifications) {
@@ -1672,6 +2244,7 @@ export class DataRepository {
       }
     }
     this.persistLocal();
+    await cacheDeleteByPrefix('vtu:cache:dashboard:');
   }
 
   // ============================================================================
@@ -1725,6 +2298,7 @@ export class DataRepository {
     hostLongitude?: number;
     hostAccuracy?: number;
   }): Promise<QRAttendanceSession> {
+    this.assertAuthoritativeStorageAvailable();
     const policy = await this.getPolicy();
     const section = await this.getSectionById(params.sectionId);
     const subject = await this.getSubjectById(params.subjectId);
@@ -1759,17 +2333,14 @@ export class DataRepository {
     );
 
     const now = Date.now();
-    const today = new Date().toISOString().split('T')[0];
-    const startTimeStr = new Date().toLocaleTimeString('en-US', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    const endTimeStr = new Date(now + duration * 60 * 1000).toLocaleTimeString('en-US', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
+    const startParts = getKolkataNowParts(new Date(now));
+    const endParts = getKolkataNowParts(new Date(now + duration * 60 * 1000));
+    const today = startParts.dateStr;
+    const startTimeStr = startParts.timeStr;
+    const endTimeStr = endParts.timeStr;
+
+    // Ensure timetable-originated class sessions for today exist before binding
+    await this.ensureTodayTimetableSessions();
 
     // Resolve or bind Common Class Session
     let boundClassSession: ClassSession | undefined;
@@ -1782,10 +2353,7 @@ export class DataRepository {
         (c) =>
           c.sectionId === section.id &&
           c.subjectId === subject.id &&
-          c.date === today &&
-          c.status !== 'Cancelled' &&
-          c.status !== 'Rescheduled' &&
-          !c.attendanceSubmitted
+          checkSessionMarkEligibility(c, new Date(now)).eligible
       );
     }
     if (!boundClassSession) {
@@ -1803,7 +2371,7 @@ export class DataRepository {
         durationHours: 1,
         topic: `${subject.name} (Dynamic QR & Manual)`,
         sessionType: 'Regular',
-        status: 'Conducted',
+        status: 'Scheduled',
         scheduledFacultyId: params.faculty.id,
         scheduledFacultyName: params.faculty.name,
         facultyId: params.faculty.id,
@@ -1888,33 +2456,44 @@ export class DataRepository {
       timestamp: new Date().toISOString(),
     });
 
+    await invalidateSessionAndDashboardCaches(newSession.id);
     return newSession;
   }
 
   public async getQrSessionById(id: string): Promise<QRAttendanceSession | null> {
-    if (this.mode === 'mongodb') {
-      const doc = await QRAttendanceSessionModel.findOne({ id }).lean();
-      if (!doc) return null;
-      const s = doc as unknown as QRAttendanceSession;
-      if (s.status === 'ACTIVE' && Date.now() > s.sessionExpiresAt) {
+    const { value: session } = await getOrSetCache(
+      RedisKeys.qrSession(id),
+      CACHE_TTLS.QR_SESSION_ACTIVE,
+      async () => {
+        if (this.mode === 'mongodb') {
+          const doc = await QRAttendanceSessionModel.findOne({ id }).lean();
+          return (doc as unknown as QRAttendanceSession) || null;
+        }
+        return this.state.qrSessions.find((item) => item.id === id) || null;
+      }
+    );
+    if (!session) return null;
+
+    if (session.status === 'ACTIVE' && Date.now() > session.sessionExpiresAt) {
+      const closedAt = new Date().toISOString();
+      if (this.mode === 'mongodb') {
         await QRAttendanceSessionModel.updateOne(
           { id },
-          { $set: { status: 'CLOSED', closedAt: new Date().toISOString() } }
+          { $set: { status: 'CLOSED', closedAt } }
         );
-        s.status = 'CLOSED';
-        s.closedAt = new Date().toISOString();
+      } else {
+        const liveSession = this.state.qrSessions.find((item) => item.id === id);
+        if (liveSession) {
+          liveSession.status = 'CLOSED';
+          liveSession.closedAt = closedAt;
+          this.persistLocal();
+        }
       }
-      return s;
+      session.status = 'CLOSED';
+      session.closedAt = closedAt;
+      await invalidateSessionAndDashboardCaches(id);
     }
-
-    const s = this.state.qrSessions.find((item) => item.id === id);
-    if (!s) return null;
-    if (s.status === 'ACTIVE' && Date.now() > s.sessionExpiresAt) {
-      s.status = 'CLOSED';
-      s.closedAt = new Date().toISOString();
-      this.persistLocal();
-    }
-    return s;
+    return session;
   }
 
   public async refreshQrToken(
@@ -1952,12 +2531,27 @@ export class DataRepository {
         }
       );
     } else {
-      session.currentQrToken = newToken;
-      session.tokenIssuedAt = now;
-      session.tokenExpiresAt = tokenExpiresAt;
-      session.refreshCount = refreshCount;
-      this.persistLocal();
+      const liveSession = this.state.qrSessions.find((item) => item.id === sessionId);
+      if (liveSession) {
+        liveSession.currentQrToken = newToken;
+        liveSession.tokenIssuedAt = now;
+        liveSession.tokenExpiresAt = tokenExpiresAt;
+        liveSession.refreshCount = refreshCount;
+        this.persistLocal();
+      }
     }
+
+    await cacheSet(
+      RedisKeys.qrSession(sessionId),
+      {
+        ...session,
+        currentQrToken: newToken,
+        tokenIssuedAt: now,
+        tokenExpiresAt,
+        refreshCount,
+      },
+      CACHE_TTLS.QR_SESSION_ACTIVE
+    );
 
     return { token: newToken, tokenExpiresAt, tokenIssuedAt: now, refreshCount };
   }
@@ -1978,24 +2572,31 @@ export class DataRepository {
         { $set: { status: 'CLOSED', closedAt } }
       );
     } else {
-      session.status = 'CLOSED';
-      session.closedAt = closedAt;
-      this.persistLocal();
+      const liveSession = this.state.qrSessions.find((item) => item.id === sessionId);
+      if (liveSession) {
+        liveSession.status = 'CLOSED';
+        liveSession.closedAt = closedAt;
+        this.persistLocal();
+      }
     }
 
+    await invalidateSessionAndDashboardCaches(sessionId);
     return { ...session, status: 'CLOSED', closedAt };
   }
 
   public async listQrSessions(facultyId?: string): Promise<QRAttendanceSession[]> {
-    if (this.mode === 'mongodb') {
-      const query: Record<string, unknown> = {};
-      if (facultyId) query.facultyId = facultyId;
-      const docs = await QRAttendanceSessionModel.find(query).sort({ createdAt: -1 }).lean();
-      return docs as unknown as QRAttendanceSession[];
-    }
-    return this.state.qrSessions
-      .filter((s) => !facultyId || s.facultyId === facultyId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const { value: all } = await getOrSetCache(
+      RedisKeys.qrSessionsAll,
+      CACHE_TTLS.QR_SESSION_ACTIVE,
+      async () => {
+        if (this.mode === 'mongodb') {
+          const docs = await QRAttendanceSessionModel.find({}).sort({ createdAt: -1 }).lean();
+          return docs as unknown as QRAttendanceSession[];
+        }
+        return [...this.state.qrSessions].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      }
+    );
+    return facultyId ? all.filter((s) => s.facultyId === facultyId) : all;
   }
 
   // --- Student Attendance Submission & Anti-Proxy Rule Engine ---
@@ -2017,6 +2618,7 @@ export class DataRepository {
     attempt: AttendanceSubmissionAttempt;
     record?: AttendanceRecord;
   }> {
+    this.assertAuthoritativeStorageAvailable();
     // Chain sequentially onto attendanceLock queue
     const execution = this.attendanceLock.then(
       () => this.executeSubmitQrAttendanceAttempt(params),
@@ -2394,7 +2996,7 @@ export class DataRepository {
           durationHours: 1,
           topic: `${session.subjectName} (${session.startTime || 'QR Lecture'})`,
           sessionType: 'Regular',
-          status: 'Conducted',
+          status: 'Scheduled',
           scheduledFacultyId: session.facultyId,
           scheduledFacultyName: session.facultyName,
           facultyId: session.facultyId,
@@ -2475,6 +3077,7 @@ export class DataRepository {
     };
 
     await this.recordAttendanceAttempt(finalAttempt);
+    await invalidateSessionAndDashboardCaches(params.sessionId);
 
     const message =
       classification === 'VERIFIED'

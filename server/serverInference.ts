@@ -10,6 +10,7 @@ import {
 } from '../src/shared/types.ts';
 import { cosineSimilarity, normalizeVector } from './biometricMatcher.ts';
 import { getSecurityConfig } from './config.ts';
+import { perfMetrics } from './perfMetrics.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -95,6 +96,9 @@ export interface ServerVerificationInferenceResult {
     detectionLatencyMs: number;
     embeddingLatencyMs: number;
     verificationLatencyMs: number;
+    scrfdMs?: number;
+    arcfaceMs?: number;
+    livenessMs?: number;
   };
 }
 
@@ -615,6 +619,7 @@ export async function runTrustedServerVerificationInference(params: {
   }
 
   // Anti-static / anti-replay check across sequential frames
+  const liveStart = performance.now();
   const madOpenClosed = computeFrameMad(baselineFrame, closedFrame);
   const madClosedAction = computeFrameMad(closedFrame, challengeFrame);
   const madActionPost = computeFrameMad(challengeFrame, postFrame);
@@ -637,8 +642,10 @@ export async function runTrustedServerVerificationInference(params: {
   }
 
   const detStart = performance.now();
-  const baseFaces = await detectFacesScrfd(baselineFrame);
-  const postFaces = await detectFacesScrfd(postFrame);
+  const [baseFaces, postFaces] = await Promise.all([
+    detectFacesScrfd(baselineFrame),
+    detectFacesScrfd(postFrame),
+  ]);
   const detectionLatencyMs = Math.round(performance.now() - detStart);
 
   if (baseFaces.length > 1 || postFaces.length > 1) {
@@ -676,8 +683,13 @@ export async function runTrustedServerVerificationInference(params: {
   const baseFace = baseFaces[0] || postFaces[0];
   const postFace = postFaces[0] || baseFaces[0];
 
-  const closedFaces = await detectFacesScrfd(closedFrame);
-  const challFaces = await detectFacesScrfd(challengeFrame);
+  const det2Start = performance.now();
+  const [closedFaces, challFaces] = await Promise.all([
+    detectFacesScrfd(closedFrame),
+    detectFacesScrfd(challengeFrame),
+  ]);
+  const totalScrfdMs = Math.round(detectionLatencyMs + (performance.now() - det2Start));
+  perfMetrics.record('scrfdInference', totalScrfdMs);
   const closedFace = closedFaces[0] || baseFace;
   const challFace = challFaces[0] || postFace;
 
@@ -773,12 +785,16 @@ export async function runTrustedServerVerificationInference(params: {
     };
   }
 
+  const livenessBeforeEmbMs = Math.max(0, Math.round(performance.now() - liveStart - totalScrfdMs));
+
   const embStart = performance.now();
   const [embBaseline, embPost] = await Promise.all([
     extractArcFaceEmbeddingServer(baselineFrame, baseFace.kps),
     extractArcFaceEmbeddingServer(postFrame, postFace.kps),
   ]);
   const embeddingLatencyMs = Math.round(performance.now() - embStart);
+  perfMetrics.record('arcfaceExtraction', embeddingLatencyMs);
+  perfMetrics.record('livenessVerification', livenessBeforeEmbMs);
   const verificationLatencyMs = Math.round(performance.now() - totalStart);
 
   const consistencyCosine = Number(cosineSimilarity(embBaseline, embPost).toFixed(4));
@@ -799,6 +815,9 @@ export async function runTrustedServerVerificationInference(params: {
         detectionLatencyMs,
         embeddingLatencyMs,
         verificationLatencyMs,
+        scrfdMs: totalScrfdMs,
+        arcfaceMs: embeddingLatencyMs,
+        livenessMs: livenessBeforeEmbMs,
       },
     };
   }
@@ -819,6 +838,9 @@ export async function runTrustedServerVerificationInference(params: {
       detectionLatencyMs,
       embeddingLatencyMs,
       verificationLatencyMs,
+      scrfdMs: totalScrfdMs,
+      arcfaceMs: embeddingLatencyMs,
+      livenessMs: livenessBeforeEmbMs,
     },
   };
 }
