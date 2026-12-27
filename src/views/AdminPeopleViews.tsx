@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { api, BulkCsvRowPayload, BulkPreviewResult } from '../api/client.ts';
+import { useDebounce } from '../hooks/useDebounce.ts';
 import {
   AcademicSection,
   AttendanceCorrectionRequest,
@@ -67,6 +68,7 @@ export const AdminStudentsView: React.FC<AdminStudentsViewProps> = ({
   );
 
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const debouncedSearchQuery = useDebounce(searchQuery, 300);
   const [sectionFilter, setSectionFilter] = useState<string>('all');
 
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
@@ -99,7 +101,7 @@ export const AdminStudentsView: React.FC<AdminStudentsViewProps> = ({
   );
 
   const students = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedSearchQuery.trim().toLowerCase();
     return cohortUsers
       .filter((u) => u.role === 'student')
       .filter((u) => (sectionFilter === 'all' ? true : u.sectionId === sectionFilter))
@@ -111,7 +113,7 @@ export const AdminStudentsView: React.FC<AdminStudentsViewProps> = ({
             u.department.toLowerCase().includes(q)
       )
       .sort((a, b) => a.identifier.localeCompare(b.identifier));
-  }, [cohortUsers, searchQuery, sectionFilter]);
+  }, [cohortUsers, debouncedSearchQuery, sectionFilter]);
 
   const handleAddStudent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -682,6 +684,7 @@ export const AdminFacultyView: React.FC<AdminFacultyViewProps> = ({
   onRefreshWorkspace,
 }) => {
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const debouncedFacultyQuery = useDebounce(searchQuery, 300);
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
   const [editingFaculty, setEditingFaculty] = useState<UserProfile | null>(null);
 
@@ -709,7 +712,7 @@ export const AdminFacultyView: React.FC<AdminFacultyViewProps> = ({
   );
 
   const facultyList = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedFacultyQuery.trim().toLowerCase();
     return cohortUsers
       .filter((u) => u.role === 'faculty')
       .filter((u) =>
@@ -720,7 +723,7 @@ export const AdminFacultyView: React.FC<AdminFacultyViewProps> = ({
             u.department.toLowerCase().includes(q)
       )
       .sort((a, b) => a.identifier.localeCompare(b.identifier));
-  }, [cohortUsers, searchQuery]);
+  }, [cohortUsers, debouncedFacultyQuery]);
 
   const handleAddFaculty = async (e: React.FormEvent) => {
     e.preventDefault();

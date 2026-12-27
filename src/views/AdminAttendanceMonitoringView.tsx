@@ -16,6 +16,7 @@ import {
   Filter,
 } from 'lucide-react';
 import { api } from '../api/client.ts';
+import { useDebounce } from '../hooks/useDebounce.ts';
 import {
   AttendanceSubmissionAttempt,
   InstitutionalPolicy,
@@ -75,6 +76,7 @@ export const AdminAttendanceMonitoringView: React.FC<AdminAttendanceMonitoringVi
 
   // Search / filter for attempts and devices
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const debouncedSearchQuery = useDebounce(searchQuery, 300);
   const [classificationFilter, setClassificationFilter] = useState<string>('ALL');
 
   const loadMonitoringData = async () => {
@@ -147,8 +149,8 @@ export const AdminAttendanceMonitoringView: React.FC<AdminAttendanceMonitoringVi
 
   const filteredAttempts = attempts.filter((a) => {
     if (classificationFilter !== 'ALL' && a.classification !== classificationFilter) return false;
-    if (!searchQuery) return true;
-    const q = searchQuery.toLowerCase();
+    if (!debouncedSearchQuery) return true;
+    const q = debouncedSearchQuery.toLowerCase();
     return (
       a.studentName.toLowerCase().includes(q) ||
       a.studentIdentifier.toLowerCase().includes(q) ||

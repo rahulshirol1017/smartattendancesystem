@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { api, BootstrapPayload, PublicMetaPayload } from './api/client.ts';
 import { AppLayout } from './components/AppLayout.tsx';
+import { DashboardSkeleton } from './components/SkeletonLoader.tsx';
 import { computeOverallSummary, computeSubjectAttendance } from './shared/attendanceMath.ts';
 import { NavigationSection, UserRole } from './shared/types.ts';
 import {
@@ -230,8 +231,18 @@ export default function App() {
   };
 
   const handleMarkNotificationsRead = async (id?: string) => {
-    await api.markNotificationsRead(id);
-    await loadWorkspaceData();
+    if (!workspace) return;
+    // Optimistic UI for non-security notification read state; revert if server rejects
+    const previousNotifications = workspace.notifications;
+    const optimisticNotifications = previousNotifications.map((n) =>
+      !id || n.id === id ? { ...n, isRead: true } : n
+    );
+    setWorkspace((prev) => (prev ? { ...prev, notifications: optimisticNotifications } : prev));
+    try {
+      await api.markNotificationsRead(id);
+    } catch {
+      setWorkspace((prev) => (prev ? { ...prev, notifications: previousNotifications } : prev));
+    }
   };
 
   const handleLogoutToHero = async () => {
@@ -249,21 +260,7 @@ export default function App() {
   };
 
   if (loading) {
-    return (
-      <div className="min-h-screen bg-[#FAF3E3] flex items-center justify-center p-6">
-        <div className="w-full max-w-3xl space-y-4">
-          <div className="h-7 w-56 rounded bg-[#E3D2B4]/60 animate-pulse" />
-          <div className="h-32 w-full rounded-md border border-[#E3D2B4] bg-white p-6 space-y-3">
-            <div className="h-4 w-48 rounded bg-[#E3D2B4]/60 animate-pulse" />
-            <div className="grid grid-cols-3 gap-4 pt-3">
-              <div className="h-10 rounded bg-[#FAF3E3] animate-pulse" />
-              <div className="h-10 rounded bg-[#FAF3E3] animate-pulse" />
-              <div className="h-10 rounded bg-[#FAF3E3] animate-pulse" />
-            </div>
-          </div>
-        </div>
-      </div>
-    );
+    return <DashboardSkeleton />;
   }
 
   if (loadError) {
@@ -356,6 +353,7 @@ export default function App() {
       onLogout={handleLogoutToHero}
       pendingCorrectionsCount={pendingCorrectionsCount}
     >
+      <div key={activeSection} className="vtu-page-enter">
       {activeSection === 'dashboard' && (
         <DashboardView
           user={workspace.user}
@@ -672,6 +670,7 @@ export default function App() {
           policy={workspace.policy}
         />
       )}
+      </div>
 
       {/* Student Time & Location Verified QR Scanner Modal */}
       <QRScannerModal

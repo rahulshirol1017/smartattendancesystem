@@ -16,6 +16,11 @@
     --vtu-danger: #B42318;
   }
 
+  html, body {
+    overflow-x: hidden;
+    max-width: 100%;
+  }
+
   body {
     font-family: 'Public Sans', 'Source Sans 3', system-ui, -apple-system, sans-serif;
     background-color: #FAF3E3;
@@ -33,6 +38,36 @@
   .font-mono, .tabular-nums {
     font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
     font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Short, crisp section transition respecting reduced-motion preferences */
+@keyframes vtuFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.vtu-page-enter {
+  animation: vtuFadeIn 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vtu-page-enter,
+  .animate-pulse,
+  .animate-spin,
+  .animate-bounce {
+    animation: none !important;
+  }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

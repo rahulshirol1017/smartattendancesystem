@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { EnrolledSubjectRecord } from '../src/shared/types.ts';
+import { circuitBreakers } from './circuitBreaker.ts';
 import { EXPECTED_ARCFACE_DIM, normalizeVector } from './biometricMatcher.ts';
 import { getInfraConfig, getSecurityConfig } from './config.ts';
 import { perfMetrics } from './perfMetrics.ts';
@@ -272,18 +273,22 @@ export async function searchQdrantCandidates(
 
   try {
     const unitVec = normalizeVector(liveEmbedding);
-    const queryRes = await client.query(infraCfg.qdrantCollection, {
-      query: unitVec,
-      limit: Math.min(150, limit * 3),
-      with_payload: true,
-      with_vector: false,
-      filter: {
-        must: [
-          { key: 'active', match: { value: true } },
-          { key: 'modelVersion', match: { value: modelVersion } },
-        ],
-      },
-    });
+    const queryRes = await circuitBreakers.qdrant.execute(
+      () =>
+        client.query(infraCfg.qdrantCollection, {
+          query: unitVec,
+          limit: Math.min(150, limit * 3),
+          with_payload: true,
+          with_vector: false,
+          filter: {
+            must: [
+              { key: 'active', match: { value: true } },
+              { key: 'modelVersion', match: { value: modelVersion } },
+            ],
+          },
+        }),
+      Number(process.env.QDRANT_TIMEOUT_MS) || (infraCfg.isCloudProduction ? 5000 : 800)
+    );
     const hits = queryRes.points || [];
 
     const searchMs = Number((performance.now() - t0).toFixed(3));

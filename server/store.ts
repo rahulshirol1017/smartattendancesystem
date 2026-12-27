@@ -2,6 +2,9 @@ import crypto from 'crypto';
 import fs from 'fs';
 import mongoose from 'mongoose';
 import path from 'path';
+import { getInfraConfig, getSecurityConfig } from './config.ts';
+import { perfMetrics } from './perfMetrics.ts';
+import { escapeRegex } from './security.ts';
 import {
   checkSessionMarkEligibility,
   getKolkataNowParts,
@@ -63,7 +66,6 @@ import {
   invalidateRosterCaches,
   invalidateSessionAndDashboardCaches,
 } from './redisCache.ts';
-import { getInfraConfig } from './config.ts';
 
 export class StorageUnavailableError extends Error {
   public readonly statusCode = 503;
@@ -84,7 +86,13 @@ export class DataRepository {
   private localDbPath: string;
   private uploadDir: string;
   private state: SeedDatabaseBundle;
-  private qrSigningSecret: string = crypto.randomBytes(32).toString('hex');
+  private qrSigningSecret: string = crypto
+    .createHmac(
+      'sha256',
+      process.env.QR_SIGNING_SECRET?.trim() || getSecurityConfig().verificationSessionSecret
+    )
+    .update('vtu-dynamic-qr-signing-key-v1')
+    .digest('hex');
   private attendanceLock: Promise<void> = Promise.resolve();
 
   constructor(localDbPath: string, uploadDir: string) {
@@ -546,10 +554,13 @@ export class DataRepository {
   // --- Users (Students, Faculty, Admins) ---
 
   public async findUserByLogin(login: string): Promise<StoredUser | null> {
-    const normalized = login.trim().toLowerCase();
+    const clean = String(login || '').trim();
+    const normalized = clean.toLowerCase();
+    perfMetrics.incrementCounter('db_queries_executed');
     if (this.mode === 'mongodb') {
+      const safeIdRegex = new RegExp(`^${escapeRegex(clean)}$`, 'i');
       const doc = await UserModel.findOne({
-        $or: [{ email: normalized }, { identifier: new RegExp(`^${login.trim()}$`, 'i') }],
+        $or: [{ email: normalized }, { identifier: safeIdRegex }],
       }).lean();
       return (doc as unknown as StoredUser) || null;
     }
@@ -1682,18 +1693,47 @@ export class DataRepository {
     let finalizedCount = 0;
     const now = new Date().toISOString();
 
-    for (const stu of enrolledStudents) {
-      if (!recordedStudentIds.has(stu.id)) {
-        await this.createOrUpdateAttendanceRecord({
-          classId: classSession.id,
-          studentId: stu.id,
-          status: 'Absent',
-          recordSource: 'Faculty Register',
-          actor: params.actor,
-          reason: params.reason || 'Class attendance finalized: unrecorded student marked Absent.',
-        });
-        finalizedCount++;
+    // Batch-insert all missing students as Absent in a single DB write (eliminates N+1 loop)
+    const missingStudents = enrolledStudents.filter((stu) => !recordedStudentIds.has(stu.id));
+    if (missingStudents.length > 0) {
+      const batchDocs: AttendanceRecord[] = missingStudents.map((stu) => ({
+        id: `rec-${stu.id}-${classSession.id}`,
+        studentId: stu.id,
+        classId: classSession.id,
+        attendanceSessionId: classSession.id,
+        sectionId: classSession.sectionId,
+        subjectId: classSession.subjectId,
+        status: 'Absent',
+        effectivePresent: false,
+        originalStatus: 'Absent',
+        recordSource: 'Faculty Register',
+        recordedById: params.actor.id,
+        recordedByName: params.actor.name,
+        timestamp: now,
+        correctionVersion: 0,
+      }));
+      if (this.mode === 'mongodb') {
+        perfMetrics.incrementCounter('db_queries_executed');
+        await AttendanceRecordModel.bulkWrite(
+          batchDocs.map((doc) => ({
+            updateOne: {
+              filter: { studentId: doc.studentId, attendanceSessionId: doc.attendanceSessionId },
+              update: { $setOnInsert: doc },
+              upsert: true,
+            },
+          })),
+          { ordered: false }
+        );
+      } else {
+        for (const doc of batchDocs) {
+          const exists = this.state.records.some(
+            (r) => r.studentId === doc.studentId && (r.attendanceSessionId || r.classId) === doc.classId
+          );
+          if (!exists) this.state.records.push(doc);
+        }
+        this.persistLocal();
       }
+      finalizedCount = missingStudents.length;
     }
 
     // Mark class session as Conducted and attendanceSubmitted: true
@@ -1946,15 +1986,85 @@ export class DataRepository {
       role: 'faculty',
     };
 
-    for (const rec of newRecords) {
-      await this.createOrUpdateAttendanceRecord({
-        classId: sessionId,
-        studentId: rec.studentId,
-        status: (rec.status === 'Corrected' ? 'Present' : rec.status) as 'Present' | 'Absent' | 'Excused',
-        recordSource: rec.recordSource || 'Faculty Register',
-        actor: defaultActor,
-        reason: 'Class register submission',
+    // Batch-upsert attendance records in a single round-trip (eliminates N+1 loop)
+    if (newRecords.length > 0) {
+      const nowIso = new Date().toISOString();
+      const normalizedDocs: AttendanceRecord[] = newRecords.map((rec) => {
+        const cleanStatus = (rec.status === 'Corrected' ? 'Present' : rec.status) as
+          | 'Present'
+          | 'Absent'
+          | 'Excused';
+        return {
+          id: rec.id || `rec-${rec.studentId}-${sessionId}`,
+          studentId: rec.studentId,
+          classId: sessionId,
+          attendanceSessionId: sessionId,
+          sectionId: existing.sectionId,
+          subjectId: existing.subjectId,
+          status: cleanStatus,
+          effectivePresent: cleanStatus === 'Present' || cleanStatus === 'Excused',
+          originalStatus: cleanStatus,
+          recordSource: rec.recordSource || 'Faculty Register',
+          recordedById: defaultActor.id,
+          recordedByName: defaultActor.name,
+          timestamp: rec.timestamp || nowIso,
+          correctionVersion: rec.correctionVersion || 0,
+        };
       });
+
+      if (this.mode === 'mongodb') {
+        perfMetrics.incrementCounter('db_queries_executed');
+        await AttendanceRecordModel.bulkWrite(
+          normalizedDocs.map((doc) => ({
+            updateOne: {
+              filter: { studentId: doc.studentId, attendanceSessionId: sessionId },
+              update: {
+                $set: {
+                  status: doc.status,
+                  effectivePresent: doc.effectivePresent,
+                  recordSource: doc.recordSource,
+                  recordedById: doc.recordedById,
+                  recordedByName: doc.recordedByName,
+                  timestamp: doc.timestamp,
+                },
+                $setOnInsert: {
+                  id: doc.id,
+                  studentId: doc.studentId,
+                  classId: doc.classId,
+                  attendanceSessionId: doc.attendanceSessionId,
+                  sectionId: doc.sectionId,
+                  subjectId: doc.subjectId,
+                  originalStatus: doc.originalStatus,
+                  correctionVersion: 0,
+                },
+              },
+              upsert: true,
+            },
+          })),
+          { ordered: false }
+        );
+      } else {
+        for (const doc of normalizedDocs) {
+          const idx = this.state.records.findIndex(
+            (r) => r.studentId === doc.studentId && (r.attendanceSessionId || r.classId) === sessionId
+          );
+          if (idx >= 0) {
+            this.state.records[idx] = {
+              ...this.state.records[idx],
+              status: doc.status,
+              effectivePresent: doc.effectivePresent,
+              recordSource: doc.recordSource,
+              recordedById: doc.recordedById,
+              recordedByName: doc.recordedByName,
+              timestamp: doc.timestamp,
+            };
+          } else {
+            this.state.records.push(doc);
+          }
+        }
+        this.persistLocal();
+      }
+      await this.checkAndAutoCloseQrSessionIfClassCompleted(sessionId).catch(() => {});
     }
 
     const updated = await this.updateClassSession(sessionId, {
@@ -2457,6 +2567,7 @@ export class DataRepository {
     });
 
     await invalidateSessionAndDashboardCaches(newSession.id);
+    await cacheSet(RedisKeys.qrSession(newSession.id), newSession, CACHE_TTLS.QR_SESSION_ACTIVE);
     return newSession;
   }
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { VTU_LOGO_SRC } from '../components/VtuEmblemLogo.tsx';
+import { VTU_LOGO_SRC, VTU_LOGO_WEBP_SRC } from '../components/VtuEmblemLogo.tsx';
 
 interface HeroPageProps {
   onNavigateToAuth: () => void;
@@ -18,16 +18,23 @@ export const HeroPage: React.FC<HeroPageProps> = ({ onNavigateToAuth }) => {
           onNavigateToAuth();
         }
       }}
-      className="min-h-screen w-full bg-[#FAF3E3] flex flex-col items-center justify-center px-6 py-12 cursor-pointer select-none focus:outline-none"
+      className="min-h-screen w-full bg-[#FAF3E3] flex flex-col items-center justify-center px-6 py-12 cursor-pointer select-none focus:outline-none overflow-x-hidden"
     >
       <div className="flex flex-col items-center text-center gap-6 max-w-3xl">
         <div className="rounded-md border border-[#E3D2B4] bg-[#FFFDF8] p-3">
-          <img
-            src={VTU_LOGO_SRC}
-            alt="Visvesvaraya Technological University Logo"
-            referrerPolicy="no-referrer"
-            className="w-52 sm:w-64 md:w-72 h-auto object-contain rounded"
-          />
+          <picture>
+            <source srcSet={VTU_LOGO_WEBP_SRC} type="image/webp" />
+            <img
+              src={VTU_LOGO_SRC}
+              alt="Visvesvaraya Technological University Logo"
+              width={410}
+              height={487}
+              fetchPriority="high"
+              decoding="async"
+              referrerPolicy="no-referrer"
+              className="w-52 sm:w-64 md:w-72 aspect-[410/487] h-auto object-contain rounded"
+            />
+          </picture>
         </div>
 
         <div className="space-y-2">

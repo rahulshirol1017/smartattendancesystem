@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Download, Search, X } from 'lucide-react';
+import { useDebounce } from '../hooks/useDebounce.ts';
 import {
   computeConfigurableExportDataset,
   ExportFileFormat,
@@ -67,6 +68,7 @@ export const AttendanceHistoryView: React.FC<AttendanceHistoryViewProps> = ({
   onStartCorrectionForRecord,
 }) => {
   const [studentSearch, setStudentSearch] = useState<string>('');
+  const debouncedStudentSearch = useDebounce(studentSearch, 300);
 
   // Download Modal State
   const [exportModalOpen, setExportModalOpen] = useState<boolean>(false);
@@ -285,14 +287,14 @@ export const AttendanceHistoryView: React.FC<AttendanceHistoryViewProps> = ({
   }, [sectionEnrolledStudents.length, rosterItems]);
 
   const visibleRoster = useMemo(() => {
-    const q = studentSearch.trim().toLowerCase();
+    const q = debouncedStudentSearch.trim().toLowerCase();
     if (!q) return rosterItems;
     return rosterItems.filter(
       (item) =>
         item.student.name.toLowerCase().includes(q) ||
         item.student.identifier.toLowerCase().includes(q)
     );
-  }, [rosterItems, studentSearch]);
+  }, [rosterItems, debouncedStudentSearch]);
 
   const openExportModal = (targetType: ExportTargetType, studentId?: string) => {
     setExportTargetType(targetType);

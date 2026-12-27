@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useDebounce } from '../hooks/useDebounce.ts';
 import {
   AlertCircle,
   AlertTriangle,
@@ -457,8 +458,9 @@ export const AdminFacialModelView: React.FC<AdminFacialModelViewProps> = ({ user
     }
   };
 
+  const debouncedSearchTerm = useDebounce(searchTerm, 300);
   const filteredStudents = allStudents.filter((s) => {
-    const q = searchTerm.toLowerCase();
+    const q = debouncedSearchTerm.toLowerCase();
     return (
       s.identifier.toLowerCase().includes(q) ||
       s.name.toLowerCase().includes(q) ||
@@ -918,7 +920,7 @@ export const AdminFacialModelView: React.FC<AdminFacialModelViewProps> = ({ user
                         <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
                           {capturedImages.map((img, idx) => (
                             <div key={idx} className="relative group border border-[#E3D2B4] rounded overflow-hidden bg-black">
-                              <img src={img.base64} alt={`Sample ${idx + 1}`} className="w-full h-20 object-cover" />
+                              <img src={img.base64} alt={`Sample ${idx + 1}`} width={160} height={80} loading="lazy" decoding="async" className="w-full h-20 object-cover" />
                               <div className="absolute inset-x-0 bottom-0 bg-black/70 text-white p-1 text-[9px] truncate">
                                 {img.angleLabel}
                               </div>

@@ -1,6 +1,8 @@
 import { createClient } from 'redis';
+import { circuitBreakers } from './circuitBreaker.ts';
 import { getInfraConfig, isLoopbackUrl, isRailwayPrivateHost } from './config.ts';
 import { perfMetrics } from './perfMetrics.ts';
+import { withSpan } from './tracing.ts';
 
 /**
  * Redis Cache-Aside Layer (Non-Authoritative Performance Accelerator)
@@ -141,6 +143,10 @@ export function isRedisReady(): boolean {
   return Boolean(client && client.isReady);
 }
 
+export function getRedisClient(): RedisClientInstance | null {
+  return client;
+}
+
 export function getRedisStatus(): {
   status: 'CONNECTED' | 'DISCONNECTED' | 'DISABLED';
   enabled: boolean;
@@ -257,7 +263,7 @@ export async function cacheGet<T>(key: string): Promise<T | null> {
   }
   const t0 = performance.now();
   try {
-    const raw = await client.get(key);
+    const raw = await circuitBreakers.redis.execute(() => client!.get(key), 1500);
     const dt = performance.now() - t0;
     perfMetrics.record('redisCacheRetrieve', dt);
     if (raw == null) {
@@ -330,7 +336,11 @@ export async function getOrSetCache<T>(
   }
 
   const dbStart = performance.now();
-  const value = await loader();
+  const value = await withSpan(
+    'db.cache_loader',
+    { kind: 'CLIENT', attributes: { 'cache.key': key } },
+    loader
+  );
   const dbDurationMs = performance.now() - dbStart;
   perfMetrics.record('mongoDbRetrieve', dbDurationMs);
 

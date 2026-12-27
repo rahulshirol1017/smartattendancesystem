@@ -709,6 +709,9 @@ export const FacultyQRAttendanceView: React.FC<FacultyQRAttendanceViewProps> = (
                 <img
                   src={qrDataUrl}
                   alt="Dynamic Attendance QR"
+                  width={256}
+                  height={256}
+                  decoding="async"
                   draggable={false}
                   onContextMenu={(e) => e.preventDefault()}
                   className="w-64 h-64 object-contain select-none pointer-events-none"

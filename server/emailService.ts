@@ -2,6 +2,9 @@ import net from 'net';
 import tls from 'tls';
 import crypto from 'crypto';
 
+import { circuitBreakers } from './circuitBreaker.ts';
+import { logger } from './logger.ts';
+
 export interface EmailDeliveryResult {
   sent: boolean;
   mode: 'smtp';
@@ -46,7 +49,7 @@ async function deliverSmtpEmail(params: {
   const secure = process.env.SMTP_SECURE === 'true' || port === 465;
 
   if (!host) {
-    console.warn(`[VTU EMAIL DISPATCH] Email to ${toEmail} blocked: SMTP_HOST is not configured.`);
+    logger.warn('email_blocked_unconfigured', { toEmail });
     return {
       sent: false,
       mode: 'smtp',
@@ -54,155 +57,164 @@ async function deliverSmtpEmail(params: {
     };
   }
 
-  console.log(`[VTU EMAIL DISPATCH] Disagreeing with placeholder delivery: Dispatching to ${toEmail} via SMTP ${host}:${port}...`);
+  logger.info('email_dispatch_start', { toEmail, host, port });
+  const rejectUnauthorized = process.env.SMTP_ALLOW_SELF_SIGNED !== 'true';
+  const timeoutMs = Math.max(3000, Math.min(30000, Number(process.env.SMTP_TIMEOUT_MS) || 12000));
 
-  return new Promise<EmailDeliveryResult>((resolve) => {
-    let resolved = false;
-    const safeResolve = (res: EmailDeliveryResult) => {
-      if (!resolved) {
-        resolved = true;
-        resolve(res);
-      }
-    };
-
-    try {
-      const isStartTls = !secure && port === 587;
-      let activeSocket: net.Socket | tls.TLSSocket;
-
-      if (secure) {
-        activeSocket = tls.connect({ host, port, rejectUnauthorized: false }, () => {});
-      } else {
-        activeSocket = net.connect({ host, port }, () => {});
-      }
-
-      let buffer = '';
-      let step = 0; // 0: greeting, 1: EHLO, 2: STARTTLS/AUTH, 3: USER, 4: PASS, 5: MAIL FROM, 6: RCPT TO, 7: DATA, 8: Body, 9: QUIT
-      const timeoutMs = 12000;
-
-      const timeout = setTimeout(() => {
-        activeSocket.destroy();
-        safeResolve({
-          sent: false,
-          mode: 'smtp',
-          error: `SMTP Timeout after ${timeoutMs / 1000}s connecting to mail server ${host}:${port}`,
-        });
-      }, timeoutMs);
-
-      const send = (sock: net.Socket, cmd: string) => {
-        sock.write(cmd + '\r\n');
-      };
-
-      const attachSocketListeners = (sock: net.Socket) => {
-        sock.on('data', (chunk) => {
-          buffer += chunk.toString();
-          const lines = buffer.split('\r\n');
-          buffer = lines.pop() || '';
-
-          for (const line of lines) {
-            const code = parseInt(line.substring(0, 3), 10);
-            if (line.charAt(3) === '-') continue; // multiline SMTP code e.g. "250-SIZE"
-
-            if (step === 0 && code === 220) {
-              step = 1;
-              send(sock, 'EHLO vtu.ac.in');
-            } else if (step === 1 && code === 250) {
-              if (isStartTls && !('encrypted' in sock)) {
-                step = 2; // issue STARTTLS
-                send(sock, 'STARTTLS');
-              } else if (user && pass) {
-                step = 3;
-                send(sock, 'AUTH LOGIN');
-              } else {
-                step = 5;
-                send(sock, `MAIL FROM:<${cleanFromEmail}>`);
-              }
-            } else if (step === 2 && code === 220) {
-              // STARTTLS accepted, upgrade socket to TLS
-              sock.removeAllListeners('data');
-              const tlsSocket = tls.connect(
-                {
-                  socket: sock,
-                  host,
-                  rejectUnauthorized: false,
-                },
-                () => {
-                  step = 1; // Resend EHLO after TLS handshake
-                  buffer = '';
-                  attachSocketListeners(tlsSocket);
-                  send(tlsSocket, 'EHLO vtu.ac.in');
-                }
-              );
-              tlsSocket.on('error', (err) => {
-                clearTimeout(timeout);
-                safeResolve({ sent: false, mode: 'smtp', error: `TLS Handshake error: ${err.message}` });
-              });
-              activeSocket = tlsSocket;
-              return;
-            } else if (step === 3 && code === 334) {
-              // Username challenge
-              step = 4;
-              send(sock, Buffer.from(user || '').toString('base64'));
-            } else if (step === 4 && code === 334) {
-              // Password challenge
-              step = 5;
-              send(sock, Buffer.from(pass || '').toString('base64'));
-            } else if (step === 5 && (code === 235 || code === 250)) {
-              // Authentication succeeded or bypassed
-              step = 6;
-              send(sock, `MAIL FROM:<${cleanFromEmail}>`);
-            } else if (step === 6 && code === 250) {
-              step = 7;
-              send(sock, `RCPT TO:<${toEmail.trim().toLowerCase()}>`);
-            } else if (step === 7 && code === 250) {
-              step = 8;
-              send(sock, 'DATA');
-            } else if (step === 8 && code === 354) {
-              step = 9;
-              const msgId = `<${Date.now()}.${crypto.randomBytes(6).toString('hex')}@vtu.ac.in>`;
-              const msg = [
-                `From: ${fromHeader}`,
-                `To: ${toEmail}`,
-                `Subject: ${subject}`,
-                `Date: ${new Date().toUTCString()}`,
-                `Message-ID: ${msgId}`,
-                'MIME-Version: 1.0',
-                'Content-Type: text/plain; charset=UTF-8',
-                '',
-                textBody,
-                '.',
-              ].join('\r\n');
-              send(sock, msg);
-            } else if (step === 9 && code === 250) {
-              clearTimeout(timeout);
-              send(sock, 'QUIT');
-              sock.end();
-              console.log(`[VTU EMAIL DISPATCH] Email successfully accepted by ${host} for ${toEmail}.`);
-              safeResolve({ sent: true, mode: 'smtp' });
-            } else if (code >= 400) {
-              clearTimeout(timeout);
-              sock.destroy();
-              console.warn(`[VTU EMAIL ERROR] SMTP server rejected with: ${line}`);
-              safeResolve({ sent: false, mode: 'smtp', error: `SMTP server returned ${line}` });
+  try {
+    return await circuitBreakers.smtp.execute(
+      () =>
+        new Promise<EmailDeliveryResult>((resolve) => {
+          let resolved = false;
+          const safeResolve = (res: EmailDeliveryResult) => {
+            if (!resolved) {
+              resolved = true;
+              resolve(res);
             }
+          };
+
+          try {
+            const isStartTls = !secure && port === 587;
+            let activeSocket: net.Socket | tls.TLSSocket;
+
+            if (secure) {
+              activeSocket = tls.connect({ host, port, rejectUnauthorized }, () => {});
+            } else {
+              activeSocket = net.connect({ host, port }, () => {});
+            }
+
+            let buffer = '';
+            let step = 0;
+
+            const timeout = setTimeout(() => {
+              activeSocket.destroy();
+              safeResolve({
+                sent: false,
+                mode: 'smtp',
+                error: `SMTP Timeout after ${timeoutMs / 1000}s connecting to mail server ${host}:${port}`,
+              });
+            }, timeoutMs);
+
+            const send = (sock: net.Socket, cmd: string) => {
+              sock.write(cmd + '\r\n');
+            };
+
+            const attachSocketListeners = (sock: net.Socket) => {
+              sock.on('data', (chunk) => {
+                buffer += chunk.toString();
+                const lines = buffer.split('\r\n');
+                buffer = lines.pop() || '';
+
+                for (const line of lines) {
+                  const code = parseInt(line.substring(0, 3), 10);
+                  if (line.charAt(3) === '-') continue;
+
+                  if (step === 0 && code === 220) {
+                    step = 1;
+                    send(sock, 'EHLO vtu.ac.in');
+                  } else if (step === 1 && code === 250) {
+                    if (isStartTls && !('encrypted' in sock)) {
+                      step = 2;
+                      send(sock, 'STARTTLS');
+                    } else if (user && pass) {
+                      step = 3;
+                      send(sock, 'AUTH LOGIN');
+                    } else {
+                      step = 5;
+                      send(sock, `MAIL FROM:<${cleanFromEmail}>`);
+                    }
+                  } else if (step === 2 && code === 220) {
+                    sock.removeAllListeners('data');
+                    const tlsSocket = tls.connect(
+                      {
+                        socket: sock,
+                        host,
+                        rejectUnauthorized,
+                      },
+                      () => {
+                        step = 1;
+                        buffer = '';
+                        attachSocketListeners(tlsSocket);
+                        send(tlsSocket, 'EHLO vtu.ac.in');
+                      }
+                    );
+                    tlsSocket.on('error', (err) => {
+                      clearTimeout(timeout);
+                      safeResolve({ sent: false, mode: 'smtp', error: `TLS Handshake error: ${err.message}` });
+                    });
+                    activeSocket = tlsSocket;
+                    return;
+                  } else if (step === 3 && code === 334) {
+                    step = 4;
+                    send(sock, Buffer.from(user || '').toString('base64'));
+                  } else if (step === 4 && code === 334) {
+                    step = 5;
+                    send(sock, Buffer.from(pass || '').toString('base64'));
+                  } else if (step === 5 && (code === 235 || code === 250)) {
+                    step = 6;
+                    send(sock, `MAIL FROM:<${cleanFromEmail}>`);
+                  } else if (step === 6 && code === 250) {
+                    step = 7;
+                    send(sock, `RCPT TO:<${toEmail.trim().toLowerCase()}>`);
+                  } else if (step === 7 && code === 250) {
+                    step = 8;
+                    send(sock, 'DATA');
+                  } else if (step === 8 && code === 354) {
+                    step = 9;
+                    const msgId = `<${Date.now()}.${crypto.randomBytes(6).toString('hex')}@vtu.ac.in>`;
+                    const msg = [
+                      `From: ${fromHeader}`,
+                      `To: ${toEmail}`,
+                      `Subject: ${subject}`,
+                      `Date: ${new Date().toUTCString()}`,
+                      `Message-ID: ${msgId}`,
+                      'MIME-Version: 1.0',
+                      'Content-Type: text/plain; charset=UTF-8',
+                      '',
+                      textBody,
+                      '.',
+                    ].join('\r\n');
+                    send(sock, msg);
+                  } else if (step === 9 && code === 250) {
+                    clearTimeout(timeout);
+                    send(sock, 'QUIT');
+                    sock.end();
+                    logger.info('email_dispatch_success', { toEmail, host });
+                    safeResolve({ sent: true, mode: 'smtp' });
+                  } else if (code >= 400) {
+                    clearTimeout(timeout);
+                    sock.destroy();
+                    logger.warn('email_dispatch_rejected', { host, smtpCode: code });
+                    safeResolve({ sent: false, mode: 'smtp', error: `SMTP server returned ${line}` });
+                  }
+                }
+              });
+
+              sock.on('error', (err) => {
+                clearTimeout(timeout);
+                logger.warn('email_dispatch_error', { error: err.message });
+                safeResolve({ sent: false, mode: 'smtp', error: err.message });
+              });
+            };
+
+            attachSocketListeners(activeSocket);
+          } catch (err) {
+            safeResolve({
+              sent: false,
+              mode: 'smtp',
+              error: err instanceof Error ? err.message : String(err),
+            });
           }
-        });
-
-        sock.on('error', (err) => {
-          clearTimeout(timeout);
-          console.warn(`[VTU EMAIL ERROR] SMTP connection error: ${err.message}`);
-          safeResolve({ sent: false, mode: 'smtp', error: err.message });
-        });
-      };
-
-      attachSocketListeners(activeSocket);
-    } catch (err) {
-      safeResolve({
-        sent: false,
-        mode: 'smtp',
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  });
+        }),
+      timeoutMs
+    );
+  } catch (err) {
+    return {
+      sent: false,
+      mode: 'smtp',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /**

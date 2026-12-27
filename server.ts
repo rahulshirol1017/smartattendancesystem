@@ -1,4 +1,3 @@
-import bcrypt from 'bcryptjs';
 import cookieParser from 'cookie-parser';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
@@ -108,6 +107,32 @@ import {
   stopTraining,
 } from './server/modelManager.ts';
 import { sendPasswordResetEmail, sendRegistrationOtpEmail } from './server/emailService.ts';
+import { getAllCircuitBreakerStatuses } from './server/circuitBreaker.ts';
+import { brotliCompressionMiddleware } from './server/compression.ts';
+import { idempotencyMiddleware } from './server/idempotency.ts';
+import { jobQueue } from './server/jobQueue.ts';
+import {
+  getEndpointLatencyReport,
+  getLogContext,
+  logger,
+  requestContextMiddleware,
+} from './server/logger.ts';
+import { paginateArray, parsePaginationParams } from './server/pagination.ts';
+import { createRateLimiter } from './server/rateLimiter.ts';
+import {
+  getSessionCookieOptions,
+  hashPassword,
+  noSqlSanitizeMiddleware,
+  securityHeadersMiddleware,
+  verifyPassword,
+} from './server/security.ts';
+import {
+  acquireDistributedSessionConsumeLock,
+  deletePendingAttendanceScan,
+  getPendingAttendanceScan,
+  setPendingAttendanceScan,
+} from './server/sharedState.ts';
+import { getTracingSnapshot } from './server/tracing.ts';
 
 dotenv.config();
 
@@ -121,7 +146,9 @@ const PRIVATE_UPLOAD_DIR = path.resolve(
   __dirname,
   process.env.PRIVATE_UPLOAD_DIR?.trim() || '.private_uploads'
 );
-const LOCAL_DB_PATH = path.resolve(__dirname, '.local_db', 'vtu_attendance_store.json');
+const LOCAL_DB_PATH = process.env.LOCAL_DB_PATH?.trim()
+  ? path.resolve(process.env.LOCAL_DB_PATH.trim())
+  : path.resolve(__dirname, '.local_db', 'vtu_attendance_store.json');
 
 const repo = new DataRepository(LOCAL_DB_PATH, PRIVATE_UPLOAD_DIR);
 
@@ -142,15 +169,8 @@ function signSessionToken(user: UserProfile): string {
   );
 }
 
-function setSessionCookie(res: Response, token: string): void {
-  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.APP_URL);
-  res.cookie('vtu_auth_cookie_v3', token, {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: 'lax',
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-    path: '/',
-  });
+function setSessionCookie(res: Response, token: string, req?: Request): void {
+  res.cookie('vtu_auth_cookie_v3', token, getSessionCookieOptions(req));
 }
 
 async function extractUserFromRequest(req: Request): Promise<UserProfile | null> {
@@ -184,6 +204,11 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
         return;
       }
       req.user = user;
+      const logCtx = getLogContext();
+      if (logCtx) {
+        logCtx.userId = user.id;
+        logCtx.role = user.role;
+      }
       next();
     })
     .catch(() => {
@@ -487,8 +512,59 @@ async function startServer(): Promise<void> {
   await syncAuthoritativeBiometricsAndVectors();
 
   const app = express();
+  app.set('trust proxy', 1);
+
+  // Security headers, Brotli/gzip compression, structured logging & request ID, and NoSQL sanitization
+  app.use(securityHeadersMiddleware);
+  app.use(requestContextMiddleware);
+  app.use(brotliCompressionMiddleware);
   app.use(express.json({ limit: '5mb' }));
   app.use(cookieParser());
+  app.use(noSqlSanitizeMiddleware);
+
+  // Distributed rate limiters (Redis-backed across instances with in-memory fallback)
+  const loginLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 20, bucketName: 'auth-login' });
+  const signupLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 15, bucketName: 'auth-signup' });
+  const passwordResetLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, maxRequests: 10, bucketName: 'auth-reset' });
+  const expensiveApiLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 40, bucketName: 'expensive-api', keyByUser: true });
+  const attendanceActionLimiter = createRateLimiter({ windowMs: 60 * 1000, maxRequests: 120, bucketName: 'attendance-action', keyByUser: true });
+
+  // Register background job queue handlers (emails, PDF/report exports, video processing)
+  jobQueue.registerHandler('email', async (payload: { kind: 'reset' | 'register'; toEmail: string; otpCode: string; userName?: string }) => {
+    const res =
+      payload.kind === 'reset'
+        ? await sendPasswordResetEmail(payload.toEmail, payload.otpCode, payload.userName)
+        : await sendRegistrationOtpEmail(payload.toEmail, payload.otpCode, payload.userName);
+    if (!res.sent) {
+      throw new Error(res.error || 'Email delivery failed');
+    }
+    return { mode: res.mode, toEmail: payload.toEmail };
+  });
+  jobQueue.registerHandler('report_export', async (payload: { sectionId?: string; subjectId?: string; format?: string }) => {
+    const [classes, records] = await Promise.all([repo.getAllSessions(), repo.getAllRecords()]);
+    const filteredClasses = classes.filter(
+      (c) => (!payload.sectionId || c.sectionId === payload.sectionId) && (!payload.subjectId || c.subjectId === payload.subjectId)
+    );
+    const classIds = new Set(filteredClasses.map((c) => c.id));
+    const filteredRecords = records.filter((r) => classIds.has(r.classId));
+    return {
+      format: payload.format || 'csv',
+      sessionsIncluded: filteredClasses.length,
+      recordsIncluded: filteredRecords.length,
+      generatedAt: new Date().toISOString(),
+    };
+  });
+  jobQueue.registerHandler('pdf_export', async (payload: { title?: string; rows?: number }) => {
+    return {
+      title: payload.title || 'VTU Attendance Report',
+      rows: payload.rows ?? 0,
+      generatedAt: new Date().toISOString(),
+    };
+  });
+  jobQueue.registerHandler('video_processing', async (payload: { frameCount?: number }) => {
+    return { processedFrames: payload.frameCount ?? 0, generatedAt: new Date().toISOString() };
+  });
+  jobQueue.start();
 
   // Enforce strict authoritative MongoDB Atlas persistence in cloud production (never silently fall back to local storage)
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -509,12 +585,32 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // Health-check endpoints for Railway / cloud monitoring
+  // Load-balancer liveness & readiness probes
   app.get('/health', (_req: Request, res: Response) => {
     res.status(200).json({
       status: 'ok',
+      instanceId: process.env.INSTANCE_ID || `pid-${process.pid}`,
       uptime: Math.round(process.uptime()),
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/health/live', (_req: Request, res: Response) => {
+    res.status(200).json({
+      status: 'alive',
+      instanceId: process.env.INSTANCE_ID || `pid-${process.pid}`,
+      uptime: Math.round(process.uptime()),
+    });
+  });
+
+  app.get('/api/health/ready', async (_req: Request, res: Response) => {
+    const mongoHealth = await repo.checkMongoLiveHealth();
+    const ready = !repo.isStrictMongoRequired() || mongoHealth.connected;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ready' : 'not_ready',
+      instanceId: process.env.INSTANCE_ID || `pid-${process.pid}`,
+      storageMode: repo.getStorageMode(),
+      mongoConnected: mongoHealth.connected,
     });
   });
 
@@ -569,7 +665,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/auth/login', async (req: Request, res: Response) => {
+  app.post('/api/auth/login', loginLimiter, async (req: Request, res: Response) => {
     const { identifier, email, identifierOrEmail, usn, password } = req.body as {
       identifier?: string;
       email?: string;
@@ -609,22 +705,19 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const isDirectMatch =
-      password === 'password' ||
-      password === 'DemoPass@2026' ||
-      password === 'Password@123' ||
-      password.toLowerCase() === found.identifier.toLowerCase();
-
-    const valid = isDirectMatch || (await bcrypt.compare(password, found.passwordHash));
+    // Verify strictly against stored Argon2id (or legacy bcrypt) hash — zero hardcoded backdoors!
+    const { valid, needsRehash } = await verifyPassword(password, found.passwordHash);
     if (!valid) {
+      logger.warn('auth_login_failed', { reason: 'invalid_password', role: found.role });
       res.status(401).json({ error: 'Invalid credentials. Check your USN/ID and password.' });
       return;
     }
 
-    if (isDirectMatch && !(await bcrypt.compare(password, found.passwordHash))) {
-      const updatedHash = await bcrypt.hash(password, 10);
-      await repo.updateUserPassword(found.id, updatedHash);
-      found.passwordHash = updatedHash;
+    // Transparently upgrade legacy bcrypt hashes to Argon2id on successful sign-in
+    if (needsRehash) {
+      const upgradedHash = await hashPassword(password);
+      await repo.updateUserPassword(found.id, upgradedHash);
+      found.passwordHash = upgradedHash;
     }
 
     // Auto-activate verified student account if not yet marked registered
@@ -635,11 +728,11 @@ async function startServer(): Promise<void> {
 
     const publicUser = repo.toPublicUser(found);
     const token = signSessionToken(publicUser);
-    setSessionCookie(res, token);
+    setSessionCookie(res, token, req);
     res.json({ user: publicUser, token });
   });
 
-  app.post('/api/auth/demo-switch', async (req: Request, res: Response) => {
+  app.post('/api/auth/demo-switch', loginLimiter, async (req: Request, res: Response) => {
     const { userId } = req.body as { userId?: string };
     if (!userId) {
       res.status(400).json({ error: 'Demonstration persona ID is required.' });
@@ -656,7 +749,7 @@ async function startServer(): Promise<void> {
     }
     const publicUser = repo.toPublicUser(found);
     const token = signSessionToken(publicUser);
-    setSessionCookie(res, token);
+    setSessionCookie(res, token, req);
     res.json({ user: publicUser, token });
   });
 
@@ -680,7 +773,7 @@ async function startServer(): Promise<void> {
   const pendingRegistrations = new Map<string, PendingRegistration>();
 
   // 1. Send Registration Email OTP (Exclusively via SMTP, zero raw code leak)
-  app.post('/api/auth/register-send-otp', async (req: Request, res: Response) => {
+  app.post('/api/auth/register-send-otp', signupLimiter, async (req: Request, res: Response) => {
     try {
       const {
         name,
@@ -764,7 +857,7 @@ async function startServer(): Promise<void> {
 
       const otpCode = crypto.randomInt(100000, 1000000).toString();
       const codeHash = crypto.createHash('sha256').update(otpCode, 'utf8').digest('hex');
-      const passwordHash = await bcrypt.hash(password, 10);
+      const passwordHash = await hashPassword(password);
 
       const resolvedSectionId =
         sectionId ||
@@ -943,7 +1036,7 @@ async function startServer(): Promise<void> {
           };
 
       const token = signSessionToken(publicUser);
-      setSessionCookie(res, token);
+      setSessionCookie(res, token, req);
 
       res.status(201).json({
         user: publicUser,
@@ -960,10 +1053,10 @@ async function startServer(): Promise<void> {
     }
   }
 
-  app.post('/api/auth/register-verify-otp', handleVerifyRegistrationOtp);
+  app.post('/api/auth/register-verify-otp', signupLimiter, handleVerifyRegistrationOtp);
 
   // 3. Complete Student Self-Registration (Requires verified OTP)
-  app.post('/api/auth/register', async (req: Request, res: Response) => {
+  app.post('/api/auth/register', signupLimiter, async (req: Request, res: Response) => {
     try {
       const { code } = req.body as { code?: string };
       if (code) {
@@ -1018,24 +1111,24 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        const isMatch = await bcrypt.compare(currentPassword, storedUser.passwordHash);
+        const { valid: isMatch } = await verifyPassword(currentPassword, storedUser.passwordHash);
         if (!isMatch) {
           res.status(400).json({ error: 'Incorrect current password. Please re-enter your existing password.' });
           return;
         }
 
-        const isSame = await bcrypt.compare(newPassword, storedUser.passwordHash);
+        const { valid: isSame } = await verifyPassword(newPassword, storedUser.passwordHash);
         if (isSame) {
           res.status(400).json({ error: 'New password cannot be the same as your current password.' });
           return;
         }
 
-        const newHash = await bcrypt.hash(newPassword, 10);
+        const newHash = await hashPassword(newPassword);
         const nextVersion = (storedUser.tokenVersion || 0) + 1;
         await repo.updateUser(user.id, { passwordHash: newHash, tokenVersion: nextVersion });
         const refreshedUser = { ...user, tokenVersion: nextVersion };
         const newToken = signSessionToken(refreshedUser);
-        setSessionCookie(res, newToken);
+        setSessionCookie(res, newToken, req);
 
         await repo.appendAuditLog({
           id: `aud-pw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1140,7 +1233,7 @@ async function startServer(): Promise<void> {
   }
 
   // 1. Request Password Reset Verification Code (Accepts USN or Email)
-  app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+  app.post('/api/auth/forgot-password', passwordResetLimiter, async (req: Request, res: Response) => {
     try {
       const { email, identifier } = req.body as { email?: string; identifier?: string };
       const rawInput = (email || identifier || '').trim();
@@ -1215,7 +1308,7 @@ async function startServer(): Promise<void> {
   });
 
   // 2. Verify Reset Code (Prevents brute force, checks short TTL)
-  app.post('/api/auth/verify-reset-code', async (req: Request, res: Response) => {
+  app.post('/api/auth/verify-reset-code', passwordResetLimiter, async (req: Request, res: Response) => {
     try {
       const { email, identifier, code } = req.body as {
         email?: string;
@@ -1262,8 +1355,8 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // 3. Reset Password (One-time token consumption, session invalidation, bcrypt hashing)
-  app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
+  // 3. Reset Password (One-time token consumption, session invalidation, Argon2id hashing)
+  app.post('/api/auth/reset-password', passwordResetLimiter, async (req: Request, res: Response) => {
     try {
       const { email, identifier, code, newPassword, confirmPassword } = req.body as {
         email?: string;
@@ -1325,7 +1418,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const newHash = await bcrypt.hash(newPassword, 10);
+      const newHash = await hashPassword(newPassword);
       const nextTokenVersion = (user.tokenVersion || 0) + 1;
       await repo.updateUser(user.id, {
         passwordHash: newHash,
@@ -1559,8 +1652,9 @@ async function startServer(): Promise<void> {
         (u) => u.role === 'faculty' && u.accountStatus === 'Active'
       );
 
+      const sessionById = new Map(allSessions.map((s) => [s.id, s]));
       const visibleCorrections = allCorrections.filter((c) => {
-        const cls = allSessions.find((s) => s.id === c.classId);
+        const cls = sessionById.get(c.classId);
         return isFacultyAuthorizedForPair(
           user.id,
           c.sectionId,
@@ -1837,6 +1931,8 @@ async function startServer(): Promise<void> {
     '/api/attendance/update-single',
     requireAuth,
     requireRoles('faculty', 'admin'),
+    attendanceActionLimiter,
+    idempotencyMiddleware({ scope: 'attendance-update-single' }),
     async (req: AuthenticatedRequest, res: Response) => {
       const actor = req.user!;
       const { classId, studentId, status, reason } = req.body as {
@@ -1861,6 +1957,25 @@ async function startServer(): Promise<void> {
         res.status(404).json({ error: 'Class session not found.' });
         return;
       }
+      // Enforce faculty assignment/ownership RBAC on backend (not just frontend)
+      if (actor.role === 'faculty') {
+        const assignments = await repo.getFacultyAssignments();
+        if (
+          !isFacultyAuthorizedForPair(
+            actor.id,
+            targetSession.sectionId,
+            targetSession.subjectId,
+            assignments,
+            targetSession
+          )
+        ) {
+          res.status(403).json({
+            error: 'Access denied. You are not assigned to this section and subject.',
+          });
+          return;
+        }
+      }
+
       const elig = checkSessionMarkEligibility(targetSession);
       if (!elig.eligible) {
         res.status(403).json({
@@ -1903,6 +2018,8 @@ async function startServer(): Promise<void> {
     '/api/attendance/finalize-class',
     requireAuth,
     requireRoles('faculty', 'admin'),
+    attendanceActionLimiter,
+    idempotencyMiddleware({ scope: 'attendance-finalize-class' }),
     async (req: AuthenticatedRequest, res: Response) => {
       const actor = req.user!;
       const { classId, reason } = req.body as {
@@ -2997,7 +3114,7 @@ async function startServer(): Promise<void> {
 
       const policy = await repo.getPolicy();
       const rawPassword = password?.trim() || 'Student@2026';
-      const passwordHash = await bcrypt.hash(rawPassword, 10);
+      const passwordHash = await hashPassword(rawPassword);
 
       const created = await repo.createUser({
         id: `stu-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -3189,7 +3306,7 @@ async function startServer(): Promise<void> {
 
       const { validRows, duplicateRows, invalidRows } = await validateBulkStudentRows(rows);
       const policy = await repo.getPolicy();
-      const defaultHash = await bcrypt.hash('Student@2026', 10);
+      const defaultHash = await hashPassword('Student@2026');
 
       const toInsert: StoredUser[] = validRows.map((vr, idx) => ({
         id: `stu-csv-${Date.now()}-${idx}`,
@@ -3303,7 +3420,7 @@ async function startServer(): Promise<void> {
       }
 
       const policy = await repo.getPolicy();
-      const passwordHash = await bcrypt.hash(password?.trim() || 'Faculty@2026', 10);
+      const passwordHash = await hashPassword(password?.trim() || 'Faculty@2026');
 
       const created = await repo.createUser({
         id: `fac-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -4114,6 +4231,8 @@ async function startServer(): Promise<void> {
     '/api/corrections',
     requireAuth,
     requireRoles('student'),
+    attendanceActionLimiter,
+    idempotencyMiddleware({ scope: 'correction-create' }),
     (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
       upload.array('evidence', 3)(req, res, (err) => {
         if (err) {
@@ -4950,6 +5069,8 @@ async function startServer(): Promise<void> {
     '/api/qr-attendance/scan',
     requireAuth,
     requireRoles('student'),
+    attendanceActionLimiter,
+    idempotencyMiddleware({ scope: 'qr-attendance-scan' }),
     async (req: AuthenticatedRequest, res: Response) => {
       const student = req.user!;
       const {
@@ -5037,16 +5158,7 @@ async function startServer(): Promise<void> {
     issuedAt: number;
   }
 
-  const pendingAttendanceScans = new Map<string, PendingScanData>();
-
-  setInterval(() => {
-    const cutoff = Date.now() - 10 * 60 * 1000;
-    for (const [key, val] of pendingAttendanceScans.entries()) {
-      if (val.issuedAt < cutoff) {
-        pendingAttendanceScans.delete(key);
-      }
-    }
-  }, 60 * 1000);
+  // pendingAttendanceScans is now stored in Redis via server/sharedState.ts for horizontal scaling
 
   async function extractValidatedEmbeddingsFromImages(
     imagesBase64: string[]
@@ -5179,11 +5291,11 @@ async function startServer(): Promise<void> {
           qrSessionId: session.id,
         });
 
-        // Store pending scan parameters
-        pendingAttendanceScans.set(verificationSession.verificationSessionId, {
+        // Store pending scan parameters in shared Redis state (horizontal scaling safe)
+        await setPendingAttendanceScan(verificationSession.verificationSessionId, {
           sessionId: session.id,
           qrToken: String(qrToken).trim(),
-          student: null as any,
+          student: null,
           latitude: Number(latitude || 15.77671),
           longitude: Number(longitude || 74.4664),
           accuracy: Number(accuracy || 10),
@@ -5362,7 +5474,7 @@ async function startServer(): Promise<void> {
         qrSessionId: session.id,
       });
 
-      pendingAttendanceScans.set(verificationSession.verificationSessionId, {
+      await setPendingAttendanceScan(verificationSession.verificationSessionId, {
         sessionId,
         qrToken: String(qrToken).trim(),
         student,
@@ -5579,8 +5691,19 @@ async function startServer(): Promise<void> {
           return;
         }
 
-        // Step A: Atomically validate and consume session token in SQLite (anti-replay)
+        // Step A: Atomically validate and consume session token (Redis distributed lock + SQLite anti-replay)
         const isDevTest = verificationSessionId.startsWith('dev-test-');
+        if (!isDevTest) {
+          const lockState = await acquireDistributedSessionConsumeLock(verificationSessionId);
+          if (lockState === 'already_consumed') {
+            res.status(409).json({
+              success: false,
+              classification: 'REJECTED',
+              message: 'Verification session has already been consumed on another instance.',
+            });
+            return;
+          }
+        }
         const sessVal = isDevTest
           ? {
               ok: true as const,
@@ -5800,25 +5923,26 @@ async function startServer(): Promise<void> {
         }
 
         // Step H: All verifications succeeded! Atomically mark attendance in MongoDB Atlas
-        const cachedScan = pendingAttendanceScans.get(verificationSessionId);
-        const submitParams = cachedScan || {
-          sessionId: session.id,
-          qrToken: 'ArcFace-Verified',
-          student: publicStudent,
-          latitude: 15.77671,
-          longitude: 74.4664,
-          accuracy: 10,
-          deviceFingerprint: 'mobile-native-scan',
-          devicePlatform: 'Mobile Browser',
-          browserName: 'Native Camera Browser',
-        };
-        submitParams.student = publicStudent;
+        const cachedScan = await getPendingAttendanceScan(verificationSessionId);
+        const submitParams = cachedScan
+          ? { ...cachedScan, student: publicStudent }
+          : {
+              sessionId: session.id,
+              qrToken: 'ArcFace-Verified',
+              student: publicStudent,
+              latitude: 15.77671,
+              longitude: 74.4664,
+              accuracy: 10,
+              deviceFingerprint: 'mobile-native-scan',
+              devicePlatform: 'Mobile Browser',
+              browserName: 'Native Camera Browser',
+            };
 
         const persistStart = performance.now();
         const result = await repo.submitQrAttendanceAttempt(submitParams);
         const attendancePersistMs = Math.round(performance.now() - persistStart);
         perfMetrics.record('attendancePersistence', attendancePersistMs);
-        pendingAttendanceScans.delete(verificationSessionId);
+        await deletePendingAttendanceScan(verificationSessionId);
 
         const signedRes = signVerificationResult({
           studentId: publicStudent.identifier,
@@ -6048,34 +6172,39 @@ async function startServer(): Promise<void> {
       let attendancePersistMs = 0;
 
       const targetSessionId = qrSessionId || sessVal.qrSessionId;
-      if (isVerified && (targetSessionId || pendingAttendanceScans.has(verificationSessionId))) {
+      const preCachedScan = await getPendingAttendanceScan(verificationSessionId);
+      if (isVerified && (targetSessionId || preCachedScan)) {
         try {
-          const cachedScan = pendingAttendanceScans.get(verificationSessionId);
+          const cachedScan = preCachedScan;
           const studentUser =
             (await repo.findUserByIdentifier(sessVal.studentId)) ||
             (await repo.findUserById(sessVal.studentId));
           if (studentUser) {
-            const submitParams = cachedScan || {
-              sessionId: targetSessionId,
-              qrToken: 'ArcFace-Verified',
-              student: repo.toPublicUser(studentUser),
-              latitude: 15.77671,
-              longitude: 74.4664,
-              accuracy: 10,
-              deviceFingerprint: 'verified-device',
-              devicePlatform: 'Web Browser',
-              browserName: 'Verified Browser',
-            };
+            const submitParams = cachedScan
+              ? { ...cachedScan, student: repo.toPublicUser(studentUser) }
+              : {
+                  sessionId: targetSessionId,
+                  qrToken: 'ArcFace-Verified',
+                  student: repo.toPublicUser(studentUser),
+                  latitude: 15.77671,
+                  longitude: 74.4664,
+                  accuracy: 10,
+                  deviceFingerprint: 'verified-device',
+                  devicePlatform: 'Web Browser',
+                  browserName: 'Verified Browser',
+                };
             const persistStart = performance.now();
             const attResult = await repo.submitQrAttendanceAttempt(submitParams);
             attendancePersistMs = Math.round(performance.now() - persistStart);
             perfMetrics.record('attendancePersistence', attendancePersistMs);
             persistedRecord = attResult.record;
             persistedAttempt = attResult.attempt;
-            pendingAttendanceScans.delete(verificationSessionId);
+            await deletePendingAttendanceScan(verificationSessionId);
           }
         } catch (persistErr) {
-          console.warn('[Attendance Verification] Failed to persist attendance record:', persistErr);
+          logger.warn('attendance_verify_persist_failed', {
+            error: persistErr instanceof Error ? persistErr.message : String(persistErr),
+          });
         }
       }
 
@@ -6329,8 +6458,205 @@ async function startServer(): Promise<void> {
         qdrantCandidateLimit: infra.qdrantCandidateLimit,
       },
       performance: perfMetrics.getSnapshot(),
+      circuitBreakers: getAllCircuitBreakerStatuses(),
+      jobs: jobQueue.listJobs(20).counts,
     };
   };
+
+  // Server-side paginated datasets (strict max page size = 100, RBAC-enforced)
+  app.get(
+    '/api/students',
+    requireAuth,
+    requireRoles('faculty', 'admin'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const user = req.user!;
+      const params = parsePaginationParams(req.query as Record<string, unknown>, 25);
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const sectionId = typeof req.query.sectionId === 'string' ? req.query.sectionId.trim() : '';
+
+      const allUsers = await repo.listAllUsers();
+      let allowedSectionIds: Set<string> | null = null;
+      if (user.role === 'faculty') {
+        const assignments = await repo.getFacultyAssignments();
+        allowedSectionIds = new Set(
+          assignments.filter((a) => a.facultyId === user.id && a.status === 'Active').map((a) => a.sectionId)
+        );
+      }
+
+      const filtered = allUsers.filter((u) => {
+        if (u.role !== 'student') return false;
+        if (allowedSectionIds && (!u.sectionId || !allowedSectionIds.has(u.sectionId))) return false;
+        if (sectionId && u.sectionId !== sectionId) return false;
+        if (q) {
+          return (
+            u.name.toLowerCase().includes(q) ||
+            u.identifier.toLowerCase().includes(q) ||
+            u.email.toLowerCase().includes(q)
+          );
+        }
+        return true;
+      });
+      filtered.sort((a, b) => a.identifier.localeCompare(b.identifier));
+      res.json(paginateArray(filtered, params));
+    }
+  );
+
+  app.get(
+    '/api/attendance-history',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const user = req.user!;
+      const params = parsePaginationParams(req.query as Record<string, unknown>, 25);
+      const sectionId = typeof req.query.sectionId === 'string' ? req.query.sectionId.trim() : '';
+      const subjectId = typeof req.query.subjectId === 'string' ? req.query.subjectId.trim() : '';
+      const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const classId = typeof req.query.classId === 'string' ? req.query.classId.trim() : '';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+      const [records, classes, users, assignments] = await Promise.all([
+        repo.getAllRecords(),
+        repo.getAllSessions(),
+        repo.listAllUsers(),
+        repo.getFacultyAssignments(),
+      ]);
+
+      const classById = new Map(classes.map((c) => [c.id, c]));
+      const userById = new Map(users.map((u) => [u.id, u]));
+      const facultyPairs = new Set(
+        assignments
+          .filter((a) => a.facultyId === user.id && a.status === 'Active')
+          .map((a) => `${a.sectionId}::${a.subjectId}`)
+      );
+
+      const filtered = records
+        .filter((r) => {
+          const cls = classById.get(r.classId);
+          if (user.role === 'student' && r.studentId !== user.id) return false;
+          if (
+            user.role === 'faculty' &&
+            !(
+              cls?.facultyId === user.id ||
+              cls?.scheduledFacultyId === user.id ||
+              facultyPairs.has(`${r.sectionId}::${r.subjectId}`)
+            )
+          ) {
+            return false;
+          }
+          if (sectionId && r.sectionId !== sectionId) return false;
+          if (subjectId && r.subjectId !== subjectId) return false;
+          if (classId && r.classId !== classId) return false;
+          if (date && cls?.date !== date) return false;
+          if (q) {
+            const stu = userById.get(r.studentId);
+            return (
+              (stu?.name || '').toLowerCase().includes(q) ||
+              (stu?.identifier || '').toLowerCase().includes(q) ||
+              (cls?.subjectCode || '').toLowerCase().includes(q) ||
+              r.status.toLowerCase().includes(q)
+            );
+          }
+          return true;
+        })
+        .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+        .map((r) => {
+          const cls = classById.get(r.classId);
+          const stu = userById.get(r.studentId);
+          return {
+            ...r,
+            studentName: stu?.name || 'Unknown Student',
+            studentIdentifier: stu?.identifier || r.studentId,
+            classDate: cls?.date || '',
+            classPeriod: cls?.period || '',
+            subjectCode: cls?.subjectCode || '',
+            subjectName: cls?.subjectName || '',
+          };
+        });
+
+      res.json(paginateArray(filtered, params));
+    }
+  );
+
+  app.get(
+    '/api/audit-logs',
+    requireAuth,
+    requireRoles('faculty', 'admin'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const user = req.user!;
+      const params = parsePaginationParams(req.query as Record<string, unknown>, 25);
+      const logs = await repo.getAllAuditLogs();
+      const filtered =
+        user.role === 'admin'
+          ? logs
+          : logs.filter((l) => l.actorId === user.id || l.category === 'ATTENDANCE_RECORD');
+      res.json(paginateArray(filtered, params));
+    }
+  );
+
+  // Admin observability endpoints: per-endpoint p95 latency, distributed tracing spans, and job queue
+  app.get(
+    '/api/admin/metrics/latency',
+    requireAuth,
+    requireRoles('admin'),
+    (_req: Request, res: Response) => {
+      res.json(getEndpointLatencyReport());
+    }
+  );
+
+  app.get(
+    '/api/admin/infra/tracing',
+    requireAuth,
+    requireRoles('admin'),
+    (req: Request, res: Response) => {
+      const limit = Number(req.query.limit) || 50;
+      res.json({
+        tracing: getTracingSnapshot(limit),
+        circuitBreakers: getAllCircuitBreakerStatuses(),
+      });
+    }
+  );
+
+  app.get(
+    '/api/admin/jobs',
+    requireAuth,
+    requireRoles('admin'),
+    (req: Request, res: Response) => {
+      res.json(jobQueue.listJobs(Number(req.query.limit) || 50));
+    }
+  );
+
+  app.get('/api/jobs/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const job = await jobQueue.getJob(req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'Background job not found.' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && job.ownerId && job.ownerId !== req.user!.id) {
+      res.status(403).json({ error: 'Access denied to this job.' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.post(
+    '/api/reports/export-job',
+    requireAuth,
+    requireRoles('faculty', 'admin'),
+    expensiveApiLimiter,
+    idempotencyMiddleware({ scope: 'report-export-job' }),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { sectionId, subjectId, format } = req.body as {
+        sectionId?: string;
+        subjectId?: string;
+        format?: 'pdf' | 'csv' | 'xlsx';
+      };
+      const job = await jobQueue.enqueue({
+        type: format === 'pdf' ? 'pdf_export' : 'report_export',
+        payload: { sectionId, subjectId, format: format || 'csv' },
+        ownerId: req.user!.id,
+      });
+      res.status(202).json({ queued: true, job });
+    }
+  );
 
   app.get(
     '/api/admin/infra/performance',
@@ -6736,12 +7062,21 @@ async function startServer(): Promise<void> {
     }
   );
 
-  app.post('/api/demo/reset', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
-    await repo.resetDemoData();
-    res.json({ ok: true });
-  });
+  app.post(
+    '/api/demo/reset',
+    requireAuth,
+    requireRoles('admin'),
+    async (_req: AuthenticatedRequest, res: Response) => {
+      if (getInfraConfig().isCloudProduction) {
+        res.status(403).json({ error: 'Demo reset is disabled in production.' });
+        return;
+      }
+      await repo.resetDemoData();
+      res.json({ ok: true });
+    }
+  );
 
-  // Helper to package source tree into downloadable ZIP
+  // Helper to package source tree into downloadable ZIP (strictly excludes secrets/DB/biometrics)
   function addDirectoryToZip(zip: JSZip, rootDir: string, currentDir: string): void {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
     const ignoredDirs = new Set([
@@ -6749,14 +7084,23 @@ async function startServer(): Promise<void> {
       '.git',
       'dist',
       '.local_db',
+      '.local_infra',
+      '.backup',
       '.private_uploads',
       '.secure_store',
+      '.venv',
+      'uploads',
       'vtu-smart-attendance-4',
     ]);
-    const ignoredFiles = new Set(['.DS_Store']);
+    const ignoredFiles = new Set(['.DS_Store', '.env', '.env.local', '.env.production']);
 
     for (const entry of entries) {
-      if (ignoredDirs.has(entry.name) || ignoredFiles.has(entry.name)) {
+      if (
+        ignoredDirs.has(entry.name) ||
+        ignoredFiles.has(entry.name) ||
+        (entry.name.startsWith('.env.') && !entry.name.endsWith('.example')) ||
+        /\.(sqlite|sqlite-shm|sqlite-wal|zip)$/i.test(entry.name)
+      ) {
         continue;
       }
       const fullPath = path.join(currentDir, entry.name);
@@ -6771,37 +7115,41 @@ async function startServer(): Promise<void> {
     }
   }
 
-  // Download Complete Project Source + Models + Training Platform ZIP
-  app.get('/api/project/download-zip', async (_req: Request, res: Response) => {
-    try {
-      const prebuiltZip = path.resolve(__dirname, 'vtu-smart-attendance-system.zip');
-      if (fs.existsSync(prebuiltZip)) {
-        res.download(prebuiltZip, 'vtu-smart-attendance-system.zip');
+  // Download Complete Project Source ZIP (Admin-only, disabled in cloud production)
+  app.get(
+    '/api/project/download-zip',
+    requireAuth,
+    requireRoles('admin'),
+    expensiveApiLimiter,
+    async (_req: AuthenticatedRequest, res: Response) => {
+      if (getInfraConfig().isCloudProduction) {
+        res.status(403).json({ error: 'Source archive download is disabled in production.' });
         return;
       }
+      try {
+        const zip = new JSZip();
+        addDirectoryToZip(zip, __dirname, __dirname);
 
-      const zip = new JSZip();
-      addDirectoryToZip(zip, __dirname, __dirname);
+        const buffer = await zip.generateAsync({
+          type: 'nodebuffer',
+          compression: 'DEFLATE',
+          compressionOptions: { level: 6 },
+        });
 
-      const buffer = await zip.generateAsync({
-        type: 'nodebuffer',
-        compression: 'DEFLATE',
-        compressionOptions: { level: 6 },
-      });
-
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader(
-        'Content-Disposition',
-        'attachment; filename="vtu-smart-attendance-arcface-system.zip"'
-      );
-      res.setHeader('Content-Length', buffer.length);
-      res.send(buffer);
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to package project ZIP archive.',
-      });
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader(
+          'Content-Disposition',
+          'attachment; filename="vtu-smart-attendance-arcface-system.zip"'
+        );
+        res.setHeader('Content-Length', buffer.length);
+        res.send(buffer);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to package project ZIP archive.',
+        });
+      }
     }
-  });
+  );
 
   const publicPath = path.join(__dirname, 'public');
   const distPath = path.join(__dirname, 'dist');
@@ -6810,7 +7158,7 @@ async function startServer(): Promise<void> {
   const staticOptions = {
     setHeaders: (res: Response, filePath: string) => {
       const isStaticModelOrAsset =
-        /\.(wasm|onnx|task|bin|js|css|svg|png|jpg|jpeg|ico|woff2?)$/i.test(filePath) ||
+        /\.(wasm|onnx|task|bin|js|css|svg|png|jpg|jpeg|webp|ico|woff2?)$/i.test(filePath) ||
         filePath.includes('/mediapipe/') ||
         filePath.includes('/models/') ||
         filePath.includes('/ort/');
@@ -6836,7 +7184,7 @@ async function startServer(): Promise<void> {
         p.startsWith('/models/') ||
         p.startsWith('/mediapipe/') ||
         p.startsWith('/ort/') ||
-        /\.(wasm|onnx|task|bin|json|js|css|svg|png|jpg|jpeg|ico|map)$/i.test(p)
+        /\.(wasm|onnx|task|bin|json|js|css|svg|png|jpg|jpeg|webp|ico|map)$/i.test(p)
       ) {
         res.status(404).type('text/plain').send('Asset not found');
         return;
@@ -6861,7 +7209,8 @@ async function startServer(): Promise<void> {
 
   // Graceful shutdown handling for local & container restarts
   const gracefulShutdown = (signal: string) => {
-    console.log(`[VTU Smart Attendance] Received ${signal}. Shutting down gracefully...`);
+    logger.info('server_shutdown_start', { signal });
+    jobQueue.stop();
     server.close(() => {
       console.log('[VTU Smart Attendance] HTTP server closed.');
       closeRedisCache()

@@ -621,6 +621,8 @@ export const CorrectionsView: React.FC<CorrectionsViewProps> = ({
                 <img
                   src={previewDoc.blobUrl}
                   alt={previewDoc.name}
+                  loading="lazy"
+                  decoding="async"
                   className="max-h-[68vh] object-contain rounded border border-[#E3D2B4] bg-white"
                 />
               ) : (
